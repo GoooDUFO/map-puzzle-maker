@@ -555,6 +555,21 @@ def _affine(geom, k):
     return affine_transform(geom, [k, 0, 0, 1, 0, 0])
 
 
+def gap_shrink(g, all_regions, gap_r):
+    """Pull region `g` back gap_r from every other region. Neighbour-aware: coast with
+    nothing next to it keeps its full size. `all_regions` is the union of every region."""
+    try:
+        others = all_regions.difference(g)
+        if not others.is_empty:
+            g = g.difference(others.buffer(gap_r, join_style=2))
+    except Exception:
+        from shapely.validation import make_valid as _mv
+        others = _mv(all_regions).buffer(0).difference(_mv(g).buffer(0))
+        if not others.is_empty:
+            g = _mv(g).buffer(0).difference(others.buffer(gap_r, join_style=2).buffer(0))
+    return g
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--geojson", required=True)
@@ -795,15 +810,7 @@ def main():
             continue
         g = processed[name]
         if gap_r > 0:
-            try:
-                others = all_processed.difference(g)
-                if not others.is_empty:
-                    g = g.difference(others.buffer(gap_r, join_style=2))
-            except Exception:
-                from shapely.validation import make_valid as _mv
-                others = _mv(all_processed).buffer(0).difference(_mv(g).buffer(0))
-                if not others.is_empty:
-                    g = _mv(g).buffer(0).difference(others.buffer(gap_r, join_style=2).buffer(0))
+            g = gap_shrink(g, all_processed, gap_r)
         if g.is_empty:
             print(f"  ! {name}: empty after gap shrink, skipped")
             continue

@@ -185,6 +185,8 @@ def load(text, name_prop="shapeName"):
             f[1] = unary_union([translate(p, 360, 0) if p.bounds[2] < 0 else p for p in _parts(f[1])])
 
     S["src"] = feats
+    S.pop("nest_cache", None)
+    S.pop("nest_hint", None)
     bs = np.array([g.bounds for _, g in feats])
     lat0 = (bs[:, 1].min() + bs[:, 3].max()) / 2.0
     S["k"] = k = math.cos(math.radians(lat0))
@@ -458,11 +460,61 @@ def prepare(cfg_json):
     bw, bh, (placed, member, shifts, scale, ext), ids = best
     true_scale = layout(ids, scale, False, bw, bh)[3] if move else scale
     turned = (bw, bh) != (uw, uh)
+    map_scale = scale
+    view = scale          # planar units -> mm in the preview
+    assembled = None
+
+    # optimized arrangement: same pieces at one shared scale, packed across the bed
+    S["pack"] = None
+    packed = False
+    if cfg.get("mode") == "packed":
+        import nest
+
+        def part(pid):
+            u, i = pid.rsplit("#", 1)
+            return parts[u][int(i)]
+
+        cache = S.setdefault("nest_cache", {})
+        sig = (tuple(assign), bool(cfg.get("fill_holes", True)), uw, uh)
+        kept, s_ = ids, None
+        for _ in range(2):      # a bigger scale can lift more islands over the mm2 filter
+            key = sig + (tuple(sorted(kept)),)
+            if key not in cache:
+                names = sorted(kept)
+                hint = S.get("nest_hint", (None, None))
+                hint = hint[1] if hint[0] == sig else None
+                _log(f"packing {len(names)} pieces...\n")
+                cache[key] = (*nest.nest([part(p) for p in names], uw, uh, map_scale, clearance=0.8,
+                                         budget=8.0 if hint else 15.0, hint=hint), names)
+            s_, tr, cs, names = cache[key]
+            if s_ is None:
+                break
+            S["nest_hint"] = (sig, s_)
+            again = kept_ids(s_)
+            if again == kept:
+                break
+            kept = again
+        if s_ is not None:
+            matrix = {}
+            for pid, (deg, tx, ty), (cx, cy) in zip(names, tr, cs):
+                a = math.radians(deg)
+                co, si = math.cos(a), math.sin(a)
+                matrix[pid] = (co, si, s_ * (-co * cx + si * cy) + tx, s_ * (-si * cx - co * cy) + ty)
+            placed = {pid: shapely.affinity.affine_transform(part(pid), [
+                s_ * m[0], -s_ * m[1], s_ * m[1], s_ * m[0], m[2], m[3]]) for pid, m in matrix.items()}
+            ids, member, shifts = set(names), {}, {0: (0.0, 0.0)}
+            scale, view, turned = s_, 1.0, False
+            ext = _bbox(list(placed.values()))
+            ab = _bbox([part(pid) for pid in names])
+            assembled = [round((ab[2] - ab[0]) * s_, 1), round((ab[3] - ab[1]) * s_, 1)]
+            S["pack"] = {"scale": s_, "matrix": matrix, "parts": {pid: part(pid) for pid in names}}
+            packed = True
 
     # 3. assemble the prepared units (planar, projected degrees) for extrude_map
     prepared = []
     for u in order:
-        ps = [placed[f"{u}#{i}"] for i in range(len(parts[u])) if f"{u}#{i}" in placed]
+        # packed tiles are cut at their true positions, so they still mate, then moved
+        ps = [parts[u][i] if packed else placed[f"{u}#{i}"] for i in range(len(parts[u])) if f"{u}#{i}" in placed]
         if ps:
             prepared.append((u, unary_union(ps)))
     S["prepared"] = prepared
@@ -472,7 +524,7 @@ def prepare(cfg_json):
     x0, y0, x1, y1 = ext
 
     def to_mm(g):
-        return shapely.affinity.affine_transform(g, [scale, 0, 0, scale, -x0 * scale, -y0 * scale])
+        return shapely.affinity.affine_transform(g, [view, 0, 0, view, -x0 * view, -y0 * view])
 
     def path(g):
         g = to_mm(g).simplify(0.12, preserve_topology=True)
@@ -501,14 +553,18 @@ def prepare(cfg_json):
                        "moved": bool(kept and ci in moved_groups),
                        "mm2": round(p.area * scale ** 2, 1),
                        "km2": round(p.area * KM_PER_DEG ** 2, 1),
-                       "d": path(g)})
+                       # a left-out part has nowhere to be drawn on a packed bed
+                       "d": path(g) if kept or not packed else ""})
         out_units.append({"name": u, "parts": ps,
-                          "mm2": round(sum(placed[f"{u}#{i}"].area for i in range(len(parts[u]))
+                          "mm2": round(sum(p.area for i, p in enumerate(parts[u])
                                            if f"{u}#{i}" in placed) * scale ** 2, 1)})
     return json.dumps({
         "units": out_units,
-        "plate": [round((x1 - x0) * scale, 1), round((y1 - y0) * scale, 1)],
-        "target": round(max(x1 - x0, y1 - y0) * scale, 3),
+        "plate": [round((x1 - x0) * view, 1), round((y1 - y0) * view, 1)],
+        "target": round(max(x1 - x0, y1 - y0) * view, 3),
+        "packed": packed, "pack_failed": cfg.get("mode") == "packed" and not packed,
+        "assembled": assembled, "map_scale": round(map_scale, 3),
+        "pack_gain_pct": round(100 * (scale / map_scale - 1), 1),
         "bed": [bed_h, bed_w] if turned else [bed_w, bed_h], "turned": turned,
         "scale": round(scale, 3), "true_scale": round(true_scale, 3),
         "gain_pct": round(100 * (scale / true_scale - 1), 1),
@@ -527,6 +583,71 @@ def _clear(path):
                 os.remove(os.path.join(root, f))
             for d in dirs:
                 os.rmdir(os.path.join(root, d))
+
+
+def _build_packed(cfg, outdir, base, min_area):
+    """The packed plate: cut every tile exactly as the map layout would (true positions,
+    neighbour-aware gap, so the tiles still mate), then rotate and move each physical
+    piece to its spot on the bed. Each piece is its own object and carries the name,
+    since a loose island no longer sits beside the tile it belongs to."""
+    from types import SimpleNamespace
+
+    import extrude_map as em
+    import trimesh
+
+    pack = S["pack"]
+    s = pack["scale"]
+    aff = shapely.affinity.affine_transform
+    pre = 0.2 / s
+    mm = {}
+    for unit, g in S["prepared"]:
+        gm = aff(g.simplify(pre, preserve_topology=True), [s, 0, 0, s, 0, 0]).simplify(0.3, preserve_topology=True)
+        mm[unit] = gm if gm.is_valid else _fix(gm)
+    everything = unary_union(list(mm.values()))
+    gap_r = float(cfg.get("gap", 0.6)) / 2.0
+    thick, depth = float(cfg.get("thickness", 1.6)), float(cfg.get("label_depth", 0.6))
+    args = SimpleNamespace(labels=bool(cfg.get("labels", True)), min_glyph=float(cfg.get("min_glyph", 0.7)),
+                           label_fit=0.8, label_max_h=14.0)
+    colors = em._palette(len(S["prepared"]))
+    abbrev = em.make_abbrev_map([])
+    scene = trimesh.Scene()
+    os.makedirs(f"{outdir}/stl", exist_ok=True)
+    assembled, on_bed, pieces = {}, {}, []
+    for ui, (unit, _) in enumerate(S["prepared"]):
+        polys = [p for p in _parts(em.gap_shrink(mm[unit], everything, gap_r)) if p.area >= min_area]
+        if not polys:
+            print(f"  ! {unit}: all parts below min-area, skipped")
+            continue
+        assembled[unit] = unary_union(polys)
+        # a part the gap shrink split in two stays together: both follow that part's move
+        sources = [pid for pid in pack["matrix"] if pid.rsplit("#", 1)[0] == unit]
+        src_mm = {pid: aff(pack["parts"][pid], [s, 0, 0, s, 0, 0]) for pid in sources}
+        groups = {}
+        for poly in polys:
+            rp = poly.representative_point()
+            groups.setdefault(min(sources, key=lambda pid: src_mm[pid].distance(rp)), []).append(poly)
+        ranked = sorted(groups.items(), key=lambda kv: -sum(p.area for p in kv[1]))
+        safe = unit.replace(" ", "_").replace("/", "-")
+        for k, (pid, ps) in enumerate(ranked):
+            co, si, ex, ey = pack["matrix"][pid]
+            moved = [aff(p, [co, -si, si, co, ex, ey]) for p in ps]
+            text = em.resolve_label(unit, moved, args, abbrev)
+            try:
+                mesh = em.build_labeled_tile(moved, text, thick, depth, args.label_fit, args.label_max_h)
+            except Exception as exc:
+                print(f"    ! tile build failed for {unit} ({exc}); falling back to plain extrusion")
+                ms = [trimesh.creation.extrude_polygon(p, height=thick) for p in moved]
+                mesh = trimesh.util.concatenate(ms) if len(ms) > 1 else ms[0]
+            mesh.visual.face_colors = colors[ui]
+            name = safe if k == 0 else f"{safe}_{k + 1}"
+            mesh.export(f"{outdir}/stl/{name}.stl")
+            scene.add_geometry(mesh, geom_name=name)
+            on_bed[name] = unary_union(moved)
+            pieces.append([f"{name}.stl", unit])
+    scene.export(f"{outdir}/{base}_plate.3mf")
+    print(f"\nexported {outdir}/{base}_plate.3mf with {len(pieces)} pieces at {s:.2f} mm per degree")
+    em._preview(scene, f"{outdir}/{base}_preview.png", 180, base)
+    return assembled, on_bed, pieces
 
 
 def build(cfg_json):
@@ -561,12 +682,17 @@ def build(cfg_json):
             "--outdir", outdir, "--out-name", base]
     if cfg.get("labels", True):
         argv.append("--labels")
-    _log("$ " + " ".join(a if " " not in a else repr(a) for a in argv[1:]) + "\n")
+    if not S.get("pack"):
+        _log("$ " + " ".join(a if " " not in a else repr(a) for a in argv[1:]) + "\n")
 
     old_argv, old_out = sys.argv, sys.stdout
     sys.argv, sys.stdout = argv, _JsWriter()
+    packed = None
     try:
-        extrude_map.main()
+        if S.get("pack"):
+            packed = _build_packed(cfg, outdir, base, min_area)
+        else:
+            extrude_map.main()
     finally:
         sys.argv, sys.stdout = old_argv, old_out
 
@@ -620,7 +746,9 @@ def build(cfg_json):
                      "area": round(parts[0].area, 1),
                      "extra": [round(p.area, 1) for p in parts[1:]], "_parts": parts})
         meshes.append(fn)
-    pairs = verify_plate.fit_pairs({r["tile"]: unary_union(r["_parts"]) for r in rows})
+    # "fit" means how the tiles mate as a puzzle: for a packed plate that is measured at
+    # their true positions, and the spacing on the bed is a separate check
+    pairs = verify_plate.fit_pairs(packed[0] if packed else {r["tile"]: unary_union(r["_parts"]) for r in rows})
     for r in rows:
         r.pop("_parts")
     plate = f"{outdir}/{base}_plate.3mf"
@@ -641,5 +769,15 @@ def build(cfg_json):
         "stls": [f"{stl_dir}/{fn}" for fn in meshes],
         "min_area": min_area,
     }
+    if packed:
+        close = verify_plate.fit_pairs(packed[1])
+        b = np.array([g.bounds for g in packed[1].values()])
+        report.update({
+            "packed": True, "pieces": packed[2],
+            "bed_spacing": round(min(p[0] for p in close), 2) if close else None,
+            "bed_overlaps": [f"{a}/{b_}" for _, a, b_, ov in close if ov > 1e-6],
+            "bed_extent": [round(float(b[:, 0].min()), 1), round(float(b[:, 1].min()), 1),
+                           round(float(b[:, 2].max()), 1), round(float(b[:, 3].max()), 1)],
+        })
     _log(f"done: {len(rows)} tiles, {len(pairs)} neighbour pairs, overlaps: {report['overlaps'] or 'none'}\n")
     return json.dumps(report)

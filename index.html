@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Map Puzzle Maker</title>
-  <link rel="stylesheet" href="style.css?v=4">
+  <link rel="stylesheet" href="style.css?v=6">
   <script type="importmap">
     {"imports": {
       "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
@@ -77,6 +77,13 @@
           <label>Bed width, mm <input id="bed-w" type="number" value="200" min="40" max="1000" step="1"></label>
           <label>Bed depth, mm <input id="bed-h" type="number" value="200" min="40" max="1000" step="1"></label>
         </div>
+        <label>Arrangement
+          <select id="mode">
+            <option value="map">Map: pieces in their real positions</option>
+            <option value="packed">Optimized: pack pieces to fill the bed</option>
+          </select>
+        </label>
+        <p id="mode-hint" class="hint mode-hint" hidden>Same shapes at one shared scale, so the tiles still fit together. They're rotated and packed to print as big as the bed allows, and the assembled map ends up larger than the bed.</p>
         <div class="grid2">
           <label>Edge margin, mm <input id="margin" type="number" value="2.5" min="0" max="50" step="0.5"></label>
           <label>Keep islands ≥ mm² <input id="island" type="number" value="15" min="0" step="1"></label>
@@ -84,7 +91,8 @@
         <label class="check"><input type="checkbox" id="move" checked> Move detached parts closer for a bigger print</label>
         <label class="check"><input type="checkbox" id="fill" checked> Fill holes no piece sits in (enclaves, lakes)</label>
         <div id="layout-info" class="info"></div>
-        <p class="hint">Click a part in the preview to keep or drop it.</p>
+        <p class="hint">Click any piece in the preview to remove it. Removed pieces are listed below to add back.</p>
+        <div id="left-out" class="info"></div>
       </div>
 
       <div class="card" id="step-build" hidden>
@@ -117,7 +125,7 @@
         <svg id="map" hidden></svg>
         <div id="tip" class="tip" hidden></div>
         <div id="legend" class="legend" hidden>
-          <span><i class="sw kept"></i>kept</span><span><i class="sw moved"></i>moved closer</span><span><i class="sw dropped"></i>dropped</span><span><i class="sw bed"></i><span id="bed-label">bed</span></span>
+          <span><i class="sw kept"></i>kept</span><span class="map-only"><i class="sw moved"></i>moved closer</span><span class="map-only"><i class="sw dropped"></i>removed</span><span><i class="sw bed"></i><span id="bed-label">bed</span></span>
         </div>
       </div>
       <div class="pane" id="pane-model" hidden>
@@ -134,6 +142,6 @@
       <div class="pane" id="pane-log" hidden><pre id="log"></pre></div>
     </section>
   </main>
-  <script type="module" src="app.js?v=4"></script>
+  <script type="module" src="app.js?v=6"></script>
 </body>
 </html>

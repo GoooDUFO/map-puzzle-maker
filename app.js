@@ -32,7 +32,7 @@ let worker, seq = 0;
 const pending = new Map();
 
 function startWorker() {
-  worker = new Worker("worker.js?v=4");
+  worker = new Worker("worker.js?v=6");
   worker.onmessage = (e) => {
     const m = e.data;
     if (m.type === "status") return setEngine(m.text);
@@ -324,8 +324,15 @@ function renderMatchSummary() {
 
 let prepToken = 0;
 const schedulePrepare = debounce(runPrepare, 250);
-["#printer", "#bed-w", "#bed-h", "#margin", "#island", "#move", "#fill"].forEach((s) =>
-  $(s).addEventListener("input", () => { state.overrides = {}; schedulePrepare(); }));
+// settings keep the pieces you've removed or added back; only loading new data clears them
+["#printer", "#bed-w", "#bed-h", "#margin", "#island", "#move", "#fill", "#mode"].forEach((s) =>
+  $(s).addEventListener("input", () => schedulePrepare()));
+$("#mode").addEventListener("input", () => {
+  const packed = $("#mode").value === "packed";
+  show($("#mode-hint"), packed);
+  $("#move").disabled = packed;     // packing moves everything anyway
+  $("#move").closest("label").style.opacity = packed ? 0.5 : "";
+});
 
 // printer picker: presets grouped by maker, plus a custom size; remembered per browser
 (function initPrinters() {
@@ -370,12 +377,13 @@ async function runPrepare() {
     return;
   }
   const token = ++prepToken;
-  setEngine("Laying out…");
+  const mode = $("#mode").value;
+  setEngine(mode === "packed" ? "Packing pieces… up to 20 seconds" : "Laying out…");
   try {
     const prep = await call("prepare", {
       assign: state.assign, bed_w: bedSize()[0], bed_h: bedSize()[1],
       margin: Math.max(+$("#margin").value || 0, 0), island_mm2: +$("#island").value || 0,
-      move_far: $("#move").checked, fill_holes: $("#fill").checked, overrides: state.overrides,
+      move_far: $("#move").checked, fill_holes: $("#fill").checked, overrides: state.overrides, mode,
     });
     if (token !== prepToken) return;
     state.prep = prep;
@@ -402,12 +410,14 @@ function renderMap(prep) {
   prep.units.forEach((u, i) => {
     const col = palette(i, n);
     for (const p of u.parts) {
+      if (!p.d) continue;     // left out of a packed bed: it's only in the list
       const cls = p.kept ? (p.moved ? "moved" : "kept") : "dropped";
       html += `<path d="${p.d}" class="${cls}" fill="${col}" data-u="${i}" data-id="${esc(p.id)}"/>`;
     }
   });
   svg.innerHTML = html + "</g>";
   $("#bed-label").textContent = `${printerName()} bed, ${bw} × ${bh} mm`;
+  $("#legend").classList.toggle("is-packed", prep.packed);
   show($("#empty"), false);
   show(svg);
   show($("#legend"));
@@ -425,7 +435,7 @@ $("#map").addEventListener("pointermove", (e) => {
   const hit = partOf(e.target);
   if (!hit) return show(tip, false);
   const { u, p } = hit;
-  const what = !p.kept ? "dropped · click to keep" : p.main ? "main part" : p.moved ? "moved closer · click to drop" : "click to drop";
+  const what = !p.kept ? "removed · click to add back" : p.moved ? "moved closer · click to remove" : "click to remove";
   tip.innerHTML = `<b>${esc(u.name)}</b><br>${fmt(p.mm2)} mm² · ${fmt(p.km2, 0)} km²<br>${what}`;
   const box = $("#pane-layout").getBoundingClientRect();
   tip.style.left = Math.min(e.clientX - box.left + 14, box.width - 250) + "px";
@@ -436,32 +446,67 @@ $("#map").addEventListener("pointerleave", () => show($("#tip"), false));
 $("#map").addEventListener("click", (e) => {
   const hit = partOf(e.target);
   if (!hit) return;
-  if (hit.p.main) {
-    $("#layout-info").insertAdjacentHTML("afterbegin", `<div class="note">The largest part of each piece is always kept.</div>`);
+  togglePart(hit.p);
+});
+
+function togglePart(p) {
+  const kept = state.prep.units.flatMap((u) => u.parts).filter((q) => q.kept);
+  if (p.kept && kept.length === 1) {
+    $("#layout-info").insertAdjacentHTML("afterbegin", `<div class="note warn">That's the last piece on the plate, so it stays.</div>`);
     return;
   }
-  state.overrides[hit.p.id] = !hit.p.kept;
+  state.overrides[p.id] = !p.kept;
   show($("#tip"), false);
   schedulePrepare();
+}
+
+// everything left off the plate, biggest first; on a packed bed this is the only way back
+function renderLeftOut(prep) {
+  const out = prep.units.flatMap((u) => {
+    const many = u.parts.length > 1;
+    return u.parts.map((p, i) => ({ id: p.id, mm2: p.mm2, label: many && i ? `${u.name} (part ${i + 1})` : u.name, kept: p.kept }));
+  }).filter((p) => !p.kept).sort((a, b) => b.mm2 - a.mm2);
+  const el = $("#left-out");
+  if (!out.length) return (el.innerHTML = "");
+  const yours = out.filter((p) => state.overrides[p.id] === false);
+  const auto = out.filter((p) => state.overrides[p.id] !== false);
+  const chips = (list) => `<div class="chips">${list.slice(0, 40).map((p) =>
+    `<button class="chip" data-id="${esc(p.id)}" title="${fmt(p.mm2)} mm²">${esc(p.label)}</button>`).join("")}</div>`;
+  let html = "";
+  if (yours.length) html += `<div>Removed by you</div>${chips(yours)}`;
+  if (auto.length) html += `<details><summary>${auto.length} small part${auto.length > 1 ? "s" : ""} under ${esc($("#island").value)} mm² left out</summary>${chips(auto)}${auto.length > 40 ? `<p class="hint">Showing the 40 largest.</p>` : ""}</details>`;
+  el.innerHTML = html;
+}
+
+$("#left-out").addEventListener("click", (e) => {
+  const id = e.target.dataset && e.target.dataset.id;
+  if (!id) return;
+  const p = state.prep.units.flatMap((u) => u.parts).find((q) => q.id === id);
+  if (p) togglePart(p);
 });
 
 function renderLayoutInfo(prep) {
   const rows = [
-    ["Plate", `${fmt(prep.plate[0])} × ${fmt(prep.plate[1])} mm on a ${prep.bed[0]} × ${prep.bed[1]} bed`],
+    [prep.packed ? "On the bed" : "Plate", `${fmt(prep.plate[0])} × ${fmt(prep.plate[1])} mm on a ${prep.bed[0]} × ${prep.bed[1]} bed`],
+    ...(prep.packed ? [["Assembled map", `${fmt(prep.assembled[0])} × ${fmt(prep.assembled[1])} mm`]] : []),
     ["Scale", `${fmt(prep.scale)} mm per degree`],
-    ["Pieces", prep.units.length],
+    ["Pieces", prep.units.filter((u) => u.parts.some((p) => p.kept)).length],
   ];
   let html = rows.map(([k, v]) => `<div class="kv"><span>${k}</span><span>${v}</span></div>`).join("");
+  if (prep.packed && prep.pack_gain_pct > 0.05)
+    html += `<div class="note good">Tiles print ${fmt(prep.pack_gain_pct, 0)}% bigger than in the map layout</div>`;
+  if (prep.pack_failed)
+    html += `<div class="note warn">Packing couldn't beat the map layout here, so this is still the map layout.</div>`;
   if (prep.turned) html += `<div class="note">The map fits bigger with the bed turned sideways. Rotate the plate 90° in your slicer.</div>`;
   for (const m of prep.moved)
     html += `<div class="note good">Moved ${esc(m.units.join(", "))} ${fmt(m.km, 0)} km closer</div>`;
-  if (prep.gain_pct > 0.05) html += `<div class="note good">Moving parts makes the whole print ${fmt(prep.gain_pct, 0)}% bigger</div>`;
-  if (prep.dropped) html += `<div class="kv"><span>Small islands dropped</span><span>${prep.dropped}</span></div>`;
+  if (!prep.packed && prep.gain_pct > 0.05) html += `<div class="note good">Moving parts makes the whole print ${fmt(prep.gain_pct, 0)}% bigger</div>`;
   if (prep.filled_holes) html += `<div class="kv"><span>Holes filled</span><span>${prep.filled_holes}</span></div>`;
-  const tiny = prep.units.filter((u) => u.mm2 < KEP).sort((a, b) => a.mm2 - b.mm2);
+  const tiny = prep.units.filter((u) => u.mm2 > 0 && u.mm2 < KEP).sort((a, b) => a.mm2 - b.mm2);
   if (tiny.length)
     html += `<div class="note warn">${tiny.map((u) => `${esc(u.name)} (${fmt(u.mm2)} mm²)`).join(", ")} ${tiny.length > 1 ? "are" : "is"} smaller than the smallest tile printed so far (${KEP} mm²).</div>`;
   $("#layout-info").innerHTML = html;
+  renderLeftOut(prep);
 }
 
 // ------------------------------------------------------------------ 4. build
@@ -524,10 +569,14 @@ function renderCheck(rep) {
   let html = `<div class="kv"><span>Tiles</span><span>${t.length}</span></div>`;
   html += `<div class="kv"><span>Smallest label</span><span>${fmt(minG.glyph, 2)} mm · ${esc(pretty(minG.tile || ""))}</span></div>`;
   html += `<div class="kv"><span>Narrowest point</span><span>${fmt(minW.waist)} mm · ${esc(pretty(minW.tile))}</span></div>`;
-  if (rep.gap) html += `<div class="kv"><span>Puzzle gaps</span><span>${rep.gap[0]}–${rep.gap[1]} mm across ${rep.pairs} pairs</span></div>`;
+  if (rep.gap) html += `<div class="kv"><span>Puzzle gaps${rep.packed ? ", assembled" : ""}</span><span>${rep.gap[0]}–${rep.gap[1]} mm across ${rep.pairs} pairs</span></div>`;
   html += rep.overlaps.length
     ? `<div class="note bad">Overlapping tiles: ${rep.overlaps.map(esc).join(", ")}</div>`
-    : `<div class="note good">No tiles overlap</div>`;
+    : `<div class="note good">${rep.packed ? "Tiles fit together with no overlaps when assembled" : "No tiles overlap"}</div>`;
+  if (rep.packed) {
+    html += `<div class="kv"><span>Spacing on the bed</span><span>${rep.bed_spacing === null ? "1 mm or more" : `${rep.bed_spacing} mm at the closest`}</span></div>`;
+    if (rep.bed_overlaps.length) html += `<div class="note bad">Touching on the bed: ${rep.bed_overlaps.map(esc).join(", ")}</div>`;
+  }
   if (rep.faint.length) html += `<div class="note warn">Labels under ${FAINT} mm may print blank: ${rep.faint.map(pretty).map(esc).join(", ")}</div>`;
   if (extras.length) html += `<div class="note">${extras.length} tile${extras.length > 1 ? "s have" : " has"} extra loose pieces (islands or exclaves). They print unlabelled.</div>`;
   $("#check-summary").innerHTML = html;
@@ -585,6 +634,8 @@ const viewer = (() => {
     group = new THREE.Group();
     const loader = new STLLoader();
     const index = new Map(unitNames.map((n, i) => [safeName(n) + ".stl", i]));
+    // a packed plate has one object per physical piece, coloured by its region
+    for (const [file, unit] of rep.pieces || []) index.set(file, unitNames.indexOf(unit));
     const box = new THREE.Box3();
     for (const s of rep.stlData) {
       const geo = loader.parse(s.data.buffer.slice(s.data.byteOffset, s.data.byteOffset + s.data.byteLength));

@@ -19,7 +19,7 @@ const ready = (async () => {
   status("Installing trimesh…");
   await py.runPythonAsync('import micropip\nawait micropip.install("trimesh==4.12.2")');
   py.FS.mkdirTree("/py");
-  for (const f of ["webapp.py", "extrude_map.py", "verify_plate.py"]) {
+  for (const f of ["webapp.py", "extrude_map.py", "verify_plate.py", "nest.py"]) {
     const r = await fetch(`py/${f}`, { cache: "no-cache" });
     if (!r.ok) throw new Error(`could not load py/${f}`);
     py.FS.writeFile(`/py/${f}`, await r.text());
@@ -29,7 +29,7 @@ const ready = (async () => {
   app = py.pyimport("webapp");
   app.set_logger((t) => postMessage({ type: "log", text: t }));
   app.set_triangulator(self.earcut);
-  py.runPython("import extrude_map, verify_plate, trimesh, matplotlib.pyplot");
+  py.runPython("import extrude_map, verify_plate, nest, trimesh, matplotlib.pyplot");
   status("ready");
 })();
 

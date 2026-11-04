@@ -128,7 +128,9 @@ td.flag-warn { color: var(--warn); font-weight: 600; }
 #pane-layout { display: flex; flex-direction: column; }
 #map { width: 100%; flex: 1; min-height: 0; display: block; }
 #map .bed { fill: none; stroke: var(--muted); stroke-dasharray: 4 3; opacity: .7; }
-#printer { margin-bottom: 8px; }
+#printer, #mode { margin-bottom: 8px; }
+.mode-hint { margin: 0 0 8px !important; }
+.legend.is-packed .map-only { display: none; }
 #custom-bed { margin-bottom: 8px; }
 #map path { stroke: var(--surface); stroke-width: .6; vector-effect: non-scaling-stroke; fill-rule: evenodd; cursor: pointer; }
 #map path.dropped { fill-opacity: .12; stroke: var(--muted); stroke-dasharray: 2 2; pointer-events: visible; }
@@ -165,3 +167,7 @@ td.flag-warn { color: var(--warn); font-weight: 600; }
   .stage { position: relative; top: 0; height: 70vh; order: -1; }
   .sub { display: none; }
 }
+
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.chip { padding: 3px 9px; border-radius: 99px; font-size: 12px; background: var(--surface-2); }
+.chip::before { content: "+ "; color: var(--accent); font-weight: 600; }
