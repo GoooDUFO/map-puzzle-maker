@@ -732,7 +732,25 @@ def build(cfg_json):
                 out.append(max(ps, key=lambda p: p.area))
         return sorted(out, key=lambda p: -p.area)
 
+    # waist() erodes each tile and re-grows the lobes. Pyodide's GEOS 3.12 buffer can
+    # throw "assigned depths do not match" on the near-collinear arcs an erosion leaves
+    # (Hungary at 315mm: re-growing a 1077mm2 lobe at w=4.0), which is fatal here. A
+    # 0.01mm simplify before each buffer removes them; waist is reported in 0.1mm steps,
+    # so the answer doesn't change.
+    def waist(poly, max_w=6.0):
+        poly = poly.simplify(0.01, preserve_topology=True)
+        for w in np.arange(0.2, max_w + 0.01, 0.1):
+            e = poly.buffer(-w / 2)
+            if e.is_empty:
+                return w
+            lobes = sorted((q.simplify(0.01, preserve_topology=True).buffer(w / 2) for q in _parts(e)),
+                           key=lambda p: -p.area)
+            if len(lobes) > 1 and lobes[1].area > verify_plate.LOBE:
+                return w
+        return max_w
+
     verify_plate.face_parts = face_parts
+    verify_plate.waist = waist
     _log("\nverifying...\n")
     rows = []
     stl_dir = f"{outdir}/stl"
