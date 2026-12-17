@@ -32,7 +32,7 @@ let worker, seq = 0;
 const pending = new Map();
 
 function startWorker() {
-  worker = new Worker("worker.js?v=6");
+  worker = new Worker("worker.js?v=8");
   worker.onmessage = (e) => {
     const m = e.data;
     if (m.type === "status") return setEngine(m.text);
@@ -61,6 +61,7 @@ async function recover(err) {
   for (const p of pending.values()) p.reject(new Error("engine restarted"));
   pending.clear();
   startWorker();
+  warmed = false;
   if (state.text) await call("load", { text: state.text, nameProp: state.nameProp });
 }
 
@@ -73,7 +74,7 @@ function setEngine(text, kind) {
   const pill = $("#engine");
   const ready = text === "ready";
   pill.className = "pill " + (kind || (ready ? "ok" : "busy"));
-  $("#engine-text").textContent = ready ? "Engine ready · runs locally" : text;
+  $("#engine-text").textContent = ready ? "Engine ready, running on this computer" : text;
 }
 
 function appendLog(text) {
@@ -322,8 +323,16 @@ function renderMatchSummary() {
 
 // ------------------------------------------------------------------ 3. layout
 
-let prepToken = 0;
-const schedulePrepare = debounce(runPrepare, 250);
+// Requests are coalesced: at most one prepare is in flight, and a click that comes in
+// meanwhile runs once it's back, with whatever the state is by then. Between clicks an
+// optimized layout keeps improving in short refine() slices, so a click never waits more
+// than one slice. Any newer prepare makes older replies stale (prepToken).
+let prepToken = 0, prepBusy = false, prepAgain = false, refining = false, building = false;
+let prepTimer = null;
+const schedulePrepare = (ms = 250) => {
+  clearTimeout(prepTimer);
+  prepTimer = setTimeout(() => { prepTimer = null; runPrepare(); }, ms);
+};
 // settings keep the pieces you've removed or added back; only loading new data clears them
 ["#printer", "#bed-w", "#bed-h", "#margin", "#island", "#move", "#fill", "#mode"].forEach((s) =>
   $(s).addEventListener("input", () => schedulePrepare()));
@@ -376,25 +385,76 @@ async function runPrepare() {
     $("#layout-info").innerHTML = `<div class="note warn">Every region is dropped. Give at least one a piece name.</div>`;
     return;
   }
+  if (prepBusy) { prepAgain = true; return; }
+  prepBusy = true;
   const token = ++prepToken;
   const mode = $("#mode").value;
-  setEngine(mode === "packed" ? "Packing pieces… up to 20 seconds" : "Laying out…");
+  setEngine(mode === "packed" ? "Packing pieces…" : "Laying out…");
+  let ok = false;
   try {
     const prep = await call("prepare", {
       assign: state.assign, bed_w: bedSize()[0], bed_h: bedSize()[1],
       margin: Math.max(+$("#margin").value || 0, 0), island_mm2: +$("#island").value || 0,
       move_far: $("#move").checked, fill_holes: $("#fill").checked, overrides: state.overrides, mode,
     });
-    if (token !== prepToken) return;
-    state.prep = prep;
-    renderMap(prep);
-    renderLayoutInfo(prep);
+    if (token === prepToken) {
+      showPrep(prep);
+      ok = true;
+    }
   } catch (e) {
     $("#layout-info").innerHTML = `<div class="note bad">Layout failed: ${esc(shortError(e))}</div>`;
     await recover(e);
   } finally {
-    if (token === prepToken) setEngine("ready");
+    prepBusy = false;
   }
+  if (prepAgain) {
+    prepAgain = false;
+    return runPrepare();
+  }
+  if (token !== prepToken) return;
+  setEngine(ok && state.prep.refining ? "Optimizing layout…" : "ready");
+  if (ok) {
+    if (state.prep.refining) refineLoop();
+    else warmBuild();
+  }
+}
+
+function showPrep(prep) {
+  state.prep = prep;
+  renderMap(prep);
+  renderLayoutInfo(prep);
+}
+
+// keep improving an optimized layout while nothing else is waiting for the engine
+async function refineLoop() {
+  if (refining) return;
+  refining = true;
+  try {
+    while (state.prep && state.prep.refining && !building && !prepBusy && !prepTimer) {
+      const token = prepToken;
+      const r = await call("refine", { seconds: 0.25 });
+      if (token !== prepToken || building) return;
+      if (r.improved) showPrep(r);
+      else state.prep.refining = r.refining;
+    }
+  } catch (e) {
+    await recover(e);
+  } finally {
+    refining = false;
+  }
+  if (state.prep && !state.prep.refining && !prepBusy && !prepTimer && !building) {
+    renderLayoutInfo(state.prep);
+    setEngine("ready");
+    warmBuild();
+  }
+}
+
+// install the 3D libraries while the user looks at the layout, so Build starts at once
+let warmed = false;
+function warmBuild() {
+  if (warmed) return;
+  warmed = true;
+  call("warm", {}).catch(() => (warmed = false));
 }
 
 function renderMap(prep) {
@@ -457,7 +517,7 @@ function togglePart(p) {
   }
   state.overrides[p.id] = !p.kept;
   show($("#tip"), false);
-  schedulePrepare();
+  schedulePrepare(30);
 }
 
 // everything left off the plate, biggest first; on a packed bed this is the only way back
@@ -495,6 +555,8 @@ function renderLayoutInfo(prep) {
   let html = rows.map(([k, v]) => `<div class="kv"><span>${k}</span><span>${v}</span></div>`).join("");
   if (prep.packed && prep.pack_gain_pct > 0.05)
     html += `<div class="note good">Tiles print ${fmt(prep.pack_gain_pct, 0)}% bigger than in the map layout</div>`;
+  if (prep.packed && prep.refining)
+    html += `<div class="note">Still looking for a bigger fit. Keep clicking or build any time; the best layout so far is shown.</div>`;
   if (prep.pack_failed)
     html += `<div class="note warn">Packing couldn't beat the map layout here, so this is still the map layout.</div>`;
   if (prep.turned) html += `<div class="note">The map fits bigger with the bed turned sideways. Rotate the plate 90° in your slicer.</div>`;
@@ -516,6 +578,7 @@ $("#build").addEventListener("click", async () => {
   const btn = $("#build");
   btn.disabled = true;
   btn.textContent = "Building…";
+  building = true;      // builds the layout on screen; the search stops here
   showError($("#build-error"), "");
   $("#log").textContent = "";
   selectTab("log");
@@ -538,6 +601,11 @@ $("#build").addEventListener("click", async () => {
   } finally {
     btn.disabled = false;
     btn.textContent = "Build plate";
+    building = false;
+    if (state.prep) {
+      state.prep.refining = false;
+      renderLayoutInfo(state.prep);
+    }
     setEngine("ready");
   }
 });

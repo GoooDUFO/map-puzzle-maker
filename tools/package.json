@@ -1,0 +1,7 @@
+{
+  "name": "map-puzzle-tools",
+  "private": true,
+  "type": "module",
+  "description": "Node harness for timing and checking the Pyodide pipeline outside the browser",
+  "dependencies": { "earcut": "2.2.4", "pyodide": "0.29.3" }
+}

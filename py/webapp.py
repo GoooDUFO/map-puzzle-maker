@@ -18,6 +18,7 @@ import math
 import os
 import re
 import sys
+import time
 import unicodedata
 import zipfile
 
@@ -113,16 +114,42 @@ def _install_safe_overlay():
     shapely.unary_union = union_all
 
 
+def _vertex_labels(edges, n):
+    """Connected-component label per vertex (the smallest vertex id in its component) for
+    an (m, 2) edge array over n vertices: min-label propagation with pointer jumping, all
+    numpy. Same partition as networkx's connected_components, a lot faster."""
+    lab = np.arange(n)
+    if len(edges) == 0:
+        return lab
+    a, b = edges[:, 0], edges[:, 1]
+    while True:
+        m = np.minimum(lab[a], lab[b])
+        new = lab.copy()
+        np.minimum.at(new, a, m)
+        np.minimum.at(new, b, m)
+        while True:                 # pointer jumping: follow labels to their roots
+            nxt = new[new]
+            if np.array_equal(nxt, new):
+                break
+            new = nxt
+        if np.array_equal(new, lab):
+            return lab
+        lab = new
+
+
 def _install_trimesh_patches():
     """Trimesh.body_count needs scipy.sparse (a ~13MB download just for this); count the
-    connected bodies with networkx instead, which 3MF export needs anyway."""
-    import networkx as nx
+    connected bodies with a numpy labelling instead."""
     import trimesh
 
     def body_count(self):
         if len(self.faces) == 0:
             return 0
-        return nx.number_connected_components(nx.from_edgelist(self.edges_unique))
+        e = np.asarray(self.edges_unique)
+        if len(e) == 0:
+            return 0
+        lab = _vertex_labels(e, int(e.max()) + 1)
+        return len(np.unique(lab[np.unique(e)]))
 
     trimesh.Trimesh.body_count = property(body_count)
 
@@ -134,7 +161,6 @@ except ImportError:
     IN_PYODIDE = False
 if IN_PYODIDE:
     _install_safe_overlay()
-    _install_trimesh_patches()
 
 
 def set_logger(fn):
@@ -143,9 +169,12 @@ def set_logger(fn):
 
 def set_triangulator(earcut):
     """trimesh needs a polygon triangulator; its usual engines (mapbox_earcut, triangle,
-    manifold3d) are C extensions with no Pyodide build, so hand it the JS earcut."""
+    manifold3d) are C extensions with no Pyodide build, so hand it the JS earcut.
+    Called once the build libraries are in (they load after the page is usable)."""
     import trimesh
     from pyodide.ffi import to_js
+
+    _install_trimesh_patches()
 
     def triangulate_polygon(polygon, triangle_args=None, engine=None, force_vertices=False, **kw):
         rings = [np.asarray(polygon.exterior.coords)[:-1, :2]]
@@ -185,8 +214,8 @@ def load(text, name_prop="shapeName"):
             f[1] = unary_union([translate(p, 360, 0) if p.bounds[2] < 0 else p for p in _parts(f[1])])
 
     S["src"] = feats
-    S.pop("nest_cache", None)
-    S.pop("nest_hint", None)
+    for key in ("nesters", "active", "base", "prepared", "prepared_spec", "pack", "last_cfg"):
+        S.pop(key, None)
     bs = np.array([g.bounds for _, g in feats])
     lat0 = (bs[:, 1].min() + bs[:, 3].max()) / 2.0
     S["k"] = k = math.cos(math.radians(lat0))
@@ -317,11 +346,12 @@ def _bbox(geoms):
     return b[:, 0].min(), b[:, 1].min(), b[:, 2].max(), b[:, 3].max()
 
 
-def _place_group(fixed, fixed_bb, comp, clear_u, bw=1.0, bh=1.0, n=70):
+def _place_group(fixed, fixed_bb, comp, comp_bb, clear_u, bw=1.0, bh=1.0, n=70):
     """Translation (dx, dy) for `comp` that gives the largest print on a bw x bh bed, i.e.
     minimises max(W / bw, H / bh) of the combined bbox, keeping `clear_u` from `fixed`.
-    Among exact ties, the one nearest the true position wins (distance 0 = stay put)."""
-    cx0, cy0, cx1, cy1 = comp.bounds
+    Among exact ties, the one nearest the true position wins (distance 0 = stay put).
+    `fixed` and `comp` are simplified outlines; the bboxes are the exact ones."""
+    cx0, cy0, cx1, cy1 = comp_bb
     cw, ch = cx1 - cx0, cy1 - cy0
     fx0, fy0, fx1, fy1 = fixed_bb
     fw, fh = fx1 - fx0, fy1 - fy0
@@ -333,9 +363,10 @@ def _place_group(fixed, fixed_bb, comp, clear_u, bw=1.0, bh=1.0, n=70):
     X, Y = (a.ravel() for a in np.meshgrid(xs, ys))
     X, Y = np.append(X, cx0), np.append(Y, cy0)
 
-    tol = max(span, 1e-9) * 0.004
-    comp_s = comp.simplify(tol, preserve_topology=True)
-    guard = fixed.simplify(tol, preserve_topology=True).buffer(clear_u)
+    # both outlines come pre-simplified by the caller (see _simple_union), to within
+    # 0.4% of the fixed part's span, which is plenty for choosing where a part goes
+    comp_s = comp
+    guard = fixed.buffer(clear_u)
     shapely.prepare(guard)
 
     def pick(X, Y):
@@ -366,19 +397,39 @@ def _place_group(fixed, fixed_bb, comp, clear_u, bw=1.0, bh=1.0, n=70):
     return bx - cx0, by - cy0
 
 
-def prepare(cfg_json):
-    cfg = json.loads(cfg_json)
-    src = S["src"]
-    assign = cfg["assign"]
-    # usable bed: the printer's build plate minus a margin on every side
-    margin = float(cfg.get("margin", 2.5))
-    bed_w, bed_h = float(cfg.get("bed_w", 180)), float(cfg.get("bed_h", 180))
-    uw, uh = max(bed_w - 2 * margin, 10.0), max(bed_h - 2 * margin, 10.0)
-    island = float(cfg.get("island_mm2", 15))
-    clear_mm = float(cfg.get("clearance_mm", 2.0))
-    overrides = cfg.get("overrides", {})
+def _components(geoms, dist):
+    """Groups of parts that lie within `dist` of each other (transitively): the parts whose
+    `dist / 2` buffers would overlap. Index + distance test, no buffering or unions."""
+    n = len(geoms)
+    parent = list(range(n))
 
-    # 1. merge sources into output units
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    if n > 1:
+        tree = shapely.STRtree(geoms)
+        a, b = tree.query(geoms, predicate="dwithin", distance=dist)
+        for i, j in zip(a.tolist(), b.tolist()):
+            ri, rj = root(i), root(j)
+            if ri != rj:
+                parent[ri] = rj
+    groups = {}
+    for i in range(n):
+        groups.setdefault(root(i), []).append(i)
+    return list(groups.values())
+
+
+def _base(assign, fill_holes):
+    """Units merged from their sources, holes filled, projected and split into parts. The
+    expensive part of prepare, and it only changes with the names or the hole setting,
+    so it is kept between calls (every click and every settings change reuses it)."""
+    key = (tuple(assign), bool(fill_holes))
+    base = S.get("base")
+    if base is not None and base["key"] == key:
+        return base
+    src = S["src"]
     order, groups = [], {}
     for (n, g), out in zip(src, assign):
         if not out:
@@ -389,14 +440,52 @@ def prepare(cfg_json):
         groups[out].append(g)
     units = {u: _valid(unary_union(groups[u])) for u in order}
     filled = 0
-    if cfg.get("fill_holes", True):
+    if fill_holes:
         units, filled = _fill_enclave_holes(units)
 
-    # 2. project (equirectangular about the mid-latitude, same as extrude_map)
+    # project (equirectangular about the mid-latitude, same as extrude_map)
     bb = _bbox(list(units.values()))
     k = math.cos(math.radians((bb[1] + bb[3]) / 2.0))
     units = {u: shapely.affinity.affine_transform(g, [k, 0, 0, 1, 0, 0]) for u, g in units.items()}
     parts = {u: sorted(_parts(g), key=lambda p: -p.area) for u, g in units.items()}
+    pid_geom = {f"{u}#{i}": p for u, ps in parts.items() for i, p in enumerate(ps)}
+    allb = _bbox(list(pid_geom.values()))
+    base = {"key": key, "order": order, "parts": parts, "geom": pid_geom, "filled": filled,
+            "allb": allb, "bounds": {pid: g.bounds for pid, g in pid_geom.items()},
+            "simple": {}, "hull": {}}
+    S["base"] = base
+    return base
+
+
+def _simple(base, pid, tol):
+    """A part simplified by about `tol` (never more), cached in ~19% tolerance steps."""
+    key = (pid, math.floor(math.log(max(tol, 1e-15)) * 6))
+    hit = base["simple"].get(key)
+    if hit is None:
+        t = math.exp(key[1] / 6)
+        g = base["geom"][pid]
+        hit = g.simplify(t, preserve_topology=True)
+        if hit.is_empty:
+            hit = g
+        base["simple"][key] = hit
+    return hit
+
+
+def prepare(cfg_json):
+    cfg = json.loads(cfg_json)
+    assign = cfg["assign"]
+    # usable bed: the printer's build plate minus a margin on every side
+    margin = float(cfg.get("margin", 2.5))
+    bed_w, bed_h = float(cfg.get("bed_w", 180)), float(cfg.get("bed_h", 180))
+    uw, uh = max(bed_w - 2 * margin, 10.0), max(bed_h - 2 * margin, 10.0)
+    island = float(cfg.get("island_mm2", 15))
+    clear_mm = float(cfg.get("clearance_mm", 2.0))
+    overrides = cfg.get("overrides", {})
+    S["last_cfg"] = cfg_json
+
+    # 1-2. merged, filled, projected units, split into parts (cached)
+    base = _base(assign, cfg.get("fill_holes", True))
+    order, parts, filled, pgeom, pbounds = base["order"], base["parts"], base["filled"], base["geom"], base["bounds"]
 
     def kept_ids(scale):
         ids = set()
@@ -413,31 +502,50 @@ def prepare(cfg_json):
     def fit(x0, y0, x1, y1, bw, bh):
         return min(bw / max(x1 - x0, 1e-12), bh / max(y1 - y0, 1e-12))
 
+    def bbox_of(pids, shifts=None):
+        b = np.array([pbounds[pid] for pid in pids])
+        if shifts is not None:
+            d = np.array([shifts[pid] for pid in pids])
+            b = b + np.column_stack((d, d))
+        return b[:, 0].min(), b[:, 1].min(), b[:, 2].max(), b[:, 3].max()
+
     def layout(ids, scale, move, bw, bh):
-        geoms = [(pid, parts[pid.rsplit("#", 1)[0]][int(pid.rsplit("#", 1)[1])]) for pid in sorted(ids)]
+        pids = sorted(ids)
+        if not move:      # nothing moves: the bbox is all that's needed
+            ext = bbox_of(pids)
+            return None, {}, {0: (0.0, 0.0)}, fit(*ext, bw, bh), ext
         clear_u = clear_mm / scale
-        blob = unary_union([g.buffer(clear_u / 2) for _, g in geoms])
-        comps = sorted(_parts(blob), key=lambda c: -c.area)
-        member = {}
-        for pid, g in geoms:
-            rp = g.representative_point()
-            member[pid] = next((ci for ci, c in enumerate(comps) if c.contains(rp)), 0)
+        # parts closer than the clearance travel together; the biggest group stays put
+        comps = _components([pgeom[p] for p in pids], clear_u)
+        comps = [[pids[i] for i in c] for c in comps]
+        # rank as the buffered blobs would: area plus the clearance ring
+        comps.sort(key=lambda c: -sum(pgeom[p].area + pgeom[p].length * clear_u / 2 for p in c))
+        member = {pid: ci for ci, c in enumerate(comps) for pid in c}
         shifts = {0: (0.0, 0.0)}
-        comp_geom = {ci: unary_union([g for pid, g in geoms if member[pid] == ci]) for ci in range(len(comps))}
-        fixed = comp_geom[0]
-        for ci in range(1, len(comps)):
-            if move:
-                dx, dy = _place_group(fixed, fixed.bounds, comp_geom[ci], clear_u, bw, bh)
-            else:
-                dx, dy = 0.0, 0.0
-            shifts[ci] = (dx, dy)
-            fixed = unary_union([fixed, translate(comp_geom[ci], dx, dy)])
-        placed = {pid: translate(g, *shifts[member[pid]]) for pid, g in geoms}
-        x0, y0, x1, y1 = _bbox(list(placed.values()))
-        return placed, member, shifts, fit(x0, y0, x1, y1, bw, bh), (x0, y0, x1, y1)
+        if len(comps) > 1:
+            span0 = max(np.subtract(bbox_of(comps[0])[2:], bbox_of(comps[0])[:2]))
+            tol = max(span0, 1e-9) * 0.004
+
+            def outline(c, dx=0.0, dy=0.0):
+                g = unary_union([_simple(base, p, tol) for p in c])
+                return translate(g, dx, dy) if dx or dy else g
+            fixed, fixed_bb = outline(comps[0]), bbox_of(comps[0])
+            for ci in range(1, len(comps)):
+                cbb = bbox_of(comps[ci])
+                if move:
+                    dx, dy = _place_group(fixed, fixed_bb, outline(comps[ci]), cbb, clear_u, bw, bh)
+                else:
+                    dx, dy = 0.0, 0.0
+                shifts[ci] = (dx, dy)
+                fixed = unary_union([fixed, outline(comps[ci], dx, dy)])
+                fixed_bb = (min(fixed_bb[0], cbb[0] + dx), min(fixed_bb[1], cbb[1] + dy),
+                            max(fixed_bb[2], cbb[2] + dx), max(fixed_bb[3], cbb[3] + dy))
+        pshift = {pid: shifts[member[pid]] for pid in pids}
+        ext = bbox_of(pids, pshift)
+        return pshift, member, shifts, fit(*ext, bw, bh), ext
 
     move = bool(cfg.get("move_far", True))
-    allb = _bbox([p for ps in parts.values() for p in ps])
+    allb = base["allb"]
 
     def solve(bw, bh):
         scale = fit(*allb, bw, bh)
@@ -457,77 +565,77 @@ def prepare(cfg_json):
         ids, res = solve(bw, bh)
         if best is None or res[3] > best[2][3] * (1 + 1e-9):
             best = (bw, bh, res, ids)
-    bw, bh, (placed, member, shifts, scale, ext), ids = best
+    bw, bh, (pshift, member, shifts, scale, ext), ids = best
+    if pshift is None:
+        pshift = {pid: (0.0, 0.0) for pid in ids}
     true_scale = layout(ids, scale, False, bw, bh)[3] if move else scale
     turned = (bw, bh) != (uw, uh)
     map_scale = scale
-    view = scale          # planar units -> mm in the preview
     assembled = None
+    # where each kept part goes, as an affine map from planar units to plate mm (before
+    # the final shift that puts the plate's corner at the origin)
+    xform = {pid: (scale, 0.0, pshift[pid][0] * scale, pshift[pid][1] * scale) for pid in ids}
 
     # optimized arrangement: same pieces at one shared scale, packed across the bed
     S["pack"] = None
-    packed = False
+    packed = refining = False
     if cfg.get("mode") == "packed":
-        import nest
-
-        def part(pid):
-            u, i = pid.rsplit("#", 1)
-            return parts[u][int(i)]
-
-        cache = S.setdefault("nest_cache", {})
-        sig = (tuple(assign), bool(cfg.get("fill_holes", True)), uw, uh)
-        kept, s_ = ids, None
-        for _ in range(2):      # a bigger scale can lift more islands over the mm2 filter
-            key = sig + (tuple(sorted(kept)),)
-            if key not in cache:
-                names = sorted(kept)
-                hint = S.get("nest_hint", (None, None))
-                hint = hint[1] if hint[0] == sig else None
-                _log(f"packing {len(names)} pieces...\n")
-                cache[key] = (*nest.nest([part(p) for p in names], uw, uh, map_scale, clearance=0.8,
-                                         budget=8.0 if hint else 15.0, hint=hint), names)
-            s_, tr, cs, names = cache[key]
-            if s_ is None:
+        # a bigger scale lifts more islands over the mm2 filter; each round fits them
+        # into the packing it has (same scale) or, if they don't fit, packs afresh
+        kept, nr = ids, None
+        for _ in range(4):
+            nr = _nester(base, kept, map_scale, uw, uh)
+            if nr.best is None:
                 break
-            S["nest_hint"] = (sig, s_)
-            again = kept_ids(s_)
+            again = kept_ids(nr.best[0])
             if again == kept:
                 break
             kept = again
-        if s_ is not None:
+        if nr is not None and nr.best is not None:
+            s_, tr, _cells = nr.best
+            names, cs = nr.names, nr.centres
+            refining = not nr.done
             matrix = {}
             for pid, (deg, tx, ty), (cx, cy) in zip(names, tr, cs):
                 a = math.radians(deg)
                 co, si = math.cos(a), math.sin(a)
                 matrix[pid] = (co, si, s_ * (-co * cx + si * cy) + tx, s_ * (-si * cx - co * cy) + ty)
-            placed = {pid: shapely.affinity.affine_transform(part(pid), [
-                s_ * m[0], -s_ * m[1], s_ * m[1], s_ * m[0], m[2], m[3]]) for pid, m in matrix.items()}
             ids, member, shifts = set(names), {}, {0: (0.0, 0.0)}
-            scale, view, turned = s_, 1.0, False
-            ext = _bbox(list(placed.values()))
-            ab = _bbox([part(pid) for pid in names])
+            scale, turned = s_, False
+            xform = {pid: (s_ * m[0], s_ * m[1], m[2], m[3]) for pid, m in matrix.items()}
+            ab = bbox_of(names)
             assembled = [round((ab[2] - ab[0]) * s_, 1), round((ab[3] - ab[1]) * s_, 1)]
-            S["pack"] = {"scale": s_, "matrix": matrix, "parts": {pid: part(pid) for pid in names}}
+            S["pack"] = {"scale": s_, "matrix": matrix, "parts": {pid: pgeom[pid] for pid in names}}
             packed = True
 
-    # 3. assemble the prepared units (planar, projected degrees) for extrude_map
-    prepared = []
-    for u in order:
-        # packed tiles are cut at their true positions, so they still mate, then moved
-        ps = [parts[u][i] if packed else placed[f"{u}#{i}"] for i in range(len(parts[u])) if f"{u}#{i}" in placed]
-        if ps:
-            prepared.append((u, unary_union(ps)))
-    S["prepared"] = prepared
+    def place(g, pid):
+        a, b, xo, yo = xform[pid]
+        return shapely.affinity.affine_transform(g, [a, -b, b, a, xo, yo])
+
+    # 3. the prepared units (planar, projected degrees) for extrude_map; packed tiles are
+    # cut at their true positions, so they still mate, then moved. Built only on demand.
+    S["prepared"] = None
+    S["prepared_spec"] = [(u, [(f"{u}#{i}", (0.0, 0.0) if packed else pshift[f"{u}#{i}"])
+                               for i in range(len(parts[u])) if f"{u}#{i}" in ids]) for u in order]
     S["scale"] = scale
 
-    # 4. preview geometry in plate mm (y up; the JS flips it)
-    x0, y0, x1, y1 = ext
+    # 4. preview geometry in plate mm (y up; the JS flips it). Outlines are drawn at
+    # 0.12mm detail; simplifying before the move is the same as after (it is a similarity)
+    tol = 0.12 / scale
+    if packed:    # exact extent: a rotated part's bounds are its convex hull's bounds
+        hull = base["hull"]
+        b = np.array([place(hull.setdefault(pid, pgeom[pid].convex_hull), pid).bounds for pid in ids])
+        x0, y0, x1, y1 = b[:, 0].min(), b[:, 1].min(), b[:, 2].max(), b[:, 3].max()
+    else:
+        x0, y0, x1, y1 = (v * scale for v in ext)
 
-    def to_mm(g):
-        return shapely.affinity.affine_transform(g, [view, 0, 0, view, -x0 * view, -y0 * view])
-
-    def path(g):
-        g = to_mm(g).simplify(0.12, preserve_topology=True)
+    def path(pid, kept):
+        g = _simple(base, pid, tol)
+        if kept:
+            g = place(g, pid)
+        else:
+            g = shapely.affinity.affine_transform(g, [scale, 0, 0, scale, 0, 0])
+        g = translate(g, -x0, -y0)
         d = []
         for p in _parts(g):
             for r in [p.exterior, *p.interiors]:
@@ -546,23 +654,23 @@ def prepare(cfg_json):
         ps = []
         for i, p in enumerate(parts[u]):
             pid = f"{u}#{i}"
-            kept = pid in placed
-            g = placed[pid] if kept else p
+            kept = pid in ids
             ci = member.get(pid)
             ps.append({"id": pid, "kept": kept, "main": i == 0,
                        "moved": bool(kept and ci in moved_groups),
                        "mm2": round(p.area * scale ** 2, 1),
                        "km2": round(p.area * KM_PER_DEG ** 2, 1),
                        # a left-out part has nowhere to be drawn on a packed bed
-                       "d": path(g) if kept or not packed else ""})
+                       "d": path(pid, kept) if kept or not packed else ""})
         out_units.append({"name": u, "parts": ps,
                           "mm2": round(sum(p.area for i, p in enumerate(parts[u])
-                                           if f"{u}#{i}" in placed) * scale ** 2, 1)})
+                                           if f"{u}#{i}" in ids) * scale ** 2, 1)})
     return json.dumps({
         "units": out_units,
-        "plate": [round((x1 - x0) * view, 1), round((y1 - y0) * view, 1)],
-        "target": round(max(x1 - x0, y1 - y0) * view, 3),
+        "plate": [round(x1 - x0, 1), round(y1 - y0, 1)],
+        "target": round(max(x1 - x0, y1 - y0), 3),
         "packed": packed, "pack_failed": cfg.get("mode") == "packed" and not packed,
+        "refining": refining,
         "assembled": assembled, "map_scale": round(map_scale, 3),
         "pack_gain_pct": round(100 * (scale / map_scale - 1), 1),
         "bed": [bed_h, bed_w] if turned else [bed_w, bed_h], "turned": turned,
@@ -572,6 +680,89 @@ def prepare(cfg_json):
         "filled_holes": filled,
         "dropped": sum(1 for u in out_units for p in u["parts"] if not p["kept"]),
     })
+
+
+# ---------------------------------------------------------------- packing, in slices
+
+PACK_LIMIT = 25.0     # seconds of search per piece set; the old one-shot budget was 15
+
+
+def _nester(base, kept, lo, uw, uh):
+    """The packing search for this exact set of pieces, created on first use and kept, so
+    undoing a click is instant. A new set starts from the best packing already found for
+    a related set at the same settings: a superset minus the extra pieces (a removal) is
+    still valid as it is; a subset gets the missing pieces fitted into its free space (an
+    island the bigger scale lets in, a piece put back). Either way the answer is there at
+    once and the search only looks above it."""
+    import nest
+
+    nesters = S.setdefault("nesters", {})
+    sig = (base["key"], uw, uh)
+    names = tuple(sorted(kept))
+    key = (sig, names)
+    nr = nesters.get(key)
+    if nr is None:
+        want = set(names)
+        sup = sub = None
+        for (sg, ks), other in nesters.items():
+            if sg != sig or other.best is None:
+                continue
+            have = set(ks)
+            if want <= have and (sup is None or other.best[0] > sup[1].best[0]):
+                sup = (ks, other)
+            elif have < want and (sub is None or other.best[0] > sub[1].best[0]):
+                sub = (ks, other)
+        start = None
+        for found in (sup, sub):
+            if found is not None:
+                ks, other = found
+                idx = {n: i for i, n in enumerate(ks)}
+                scale, tr, cells = other.best
+                start = (scale, [tr[idx[n]] if n in idx else None for n in names], cells)
+                break
+        # one tolerance per map, so every search draws a part the same way
+        tol = 0.1 * max(base["allb"][2] - base["allb"][0], base["allb"][3] - base["allb"][1]) / 175.0
+        nr = nest.Nester([base["geom"][p] for p in names], uw, uh, lo, clearance=0.8,
+                         start=start, limit=PACK_LIMIT, tol=tol)
+        how = (" (from the last packing)" if nr.best is not None and start is not None
+               and all(t is not None for t in start[1])
+               else f" ({nr.extended} fitted into the last packing)" if nr.extended else "")
+        _log(f"packing {len(names)} pieces{how}...\n")
+        nr.names = list(names)
+        nesters[key] = nr
+        # show something good straight away: a fresh search gets a short first slice
+        t0 = time.time()
+        fresh = nr.best is None
+        while not nr.done and (nr.best is None or (fresh and time.time() - t0 < 0.6)):
+            nr.step(0.2)
+    S["active"] = key
+    return nr
+
+
+def refine(seconds=0.4):
+    """Run the active packing search a little longer. Returns a fresh prepare() result when
+    the packing got bigger, else {"improved": false, "refining": <still searching>}."""
+    nr = S.get("nesters", {}).get(S.get("active"))
+    if nr is None or nr.done or S.get("last_cfg") is None:
+        return json.dumps({"improved": False, "refining": False})
+    if not nr.step(float(seconds)):
+        return json.dumps({"improved": False, "refining": not nr.done})
+    out = json.loads(prepare(S["last_cfg"]))
+    out["improved"] = True
+    return json.dumps(out)
+
+
+def _prepared():
+    """The prepared units for the build, from the spec the last prepare() left."""
+    if S.get("prepared") is None:
+        geom = S["base"]["geom"]
+        prepared = []
+        for u, spec in S["prepared_spec"]:
+            ps = [translate(geom[pid], dx, dy) if dx or dy else geom[pid] for pid, (dx, dy) in spec]
+            if ps:
+                prepared.append((u, unary_union(ps)))
+        S["prepared"] = prepared
+    return S["prepared"]
 
 
 # ---------------------------------------------------------------- build + verify
@@ -614,7 +805,7 @@ def _build_packed(cfg, outdir, base, min_area):
     os.makedirs(f"{outdir}/stl", exist_ok=True)
     assembled, on_bed, pieces = {}, {}, []
     for ui, (unit, _) in enumerate(S["prepared"]):
-        polys = [p for p in _parts(em.gap_shrink(mm[unit], everything, gap_r)) if p.area >= min_area]
+        polys = [p for p in _parts(_safe_gap_shrink(mm[unit], everything, gap_r)) if p.area >= min_area]
         if not polys:
             print(f"  ! {unit}: all parts below min-area, skipped")
             continue
@@ -650,23 +841,59 @@ def _build_packed(cfg, outdir, base, min_area):
     return assembled, on_bed, pieces
 
 
+def _geojson_text(named):
+    """json.dump of the FeatureCollection, byte for byte, without walking a million floats
+    through the pure-Python encoder (that alone took seconds on a big map)."""
+    def ring(r):
+        return "[" + ", ".join(f"[{x!r}, {y!r}]" for x, y in np.asarray(r.coords)[:, :2].tolist()) + "]"
+
+    def poly(p):
+        return "[" + ", ".join(ring(r) for r in (p.exterior, *p.interiors)) + "]"
+
+    feats = []
+    for n, g in named:
+        if g.geom_type == "Polygon":
+            geom = '{"type": "Polygon", "coordinates": ' + poly(g) + "}"
+        else:
+            geom = '{"type": "MultiPolygon", "coordinates": [' + ", ".join(poly(p) for p in g.geoms) + "]}"
+        feats.append('{"type": "Feature", "properties": {"shapeName": ' + json.dumps(n) + '}, "geometry": ' + geom + "}")
+    return '{"type": "FeatureCollection", "features": [' + ", ".join(feats) + "]}"
+
+
+def _safe_gap_shrink(g, all_regions, gap_r):
+    """extrude_map.gap_shrink (mm), with the neighbours' outline simplified by 1 micron
+    before the mitred buffer. Pyodide's GEOS 3.12 can throw "assigned depths do not match"
+    on the near-collinear vertices an overlay leaves (Haiti packed at 88.3 mm/deg), and
+    that is fatal here; the simplify removes them and moves nothing you could print.
+    Used for the packed plate only: the map build keeps extrude_map's own, because label
+    fitting is chaotic enough that even this flips some labels (Romania/Alba 6.0 -> 3.4mm)
+    and the map output should stay exactly what the desktop script makes."""
+    others = all_regions.difference(g)
+    if others.is_empty:
+        return g
+    return g.difference(others.simplify(0.001, preserve_topology=True).buffer(gap_r, join_style=2))
+
+
 def build(cfg_json):
     import extrude_map
     import verify_plate
 
     cfg = json.loads(cfg_json)
     scale = S["scale"]
+    _prepared()
     base = re.sub(r"[^A-Za-z0-9_-]+", "_", cfg.get("base", "puzzle")).strip("_") or "puzzle"
     outdir = f"{WORK}/out"
     os.makedirs(WORK, exist_ok=True)
     _clear(outdir)
 
-    gj = {"type": "FeatureCollection",
-          "features": [{"type": "Feature", "properties": {"shapeName": n}, "geometry": mapping(g)}
-                       for n, g in S["prepared"]]}
+    # the prepared GeoJSON is a download; extrude_map gets the same geometry in memory
+    # (a JSON round trip is exact, so this is what it would have read back)
     src = f"{WORK}/{base}.geojson"
     with open(src, "w") as f:
-        json.dump(gj, f)
+        f.write(_geojson_text(S["prepared"]))
+    extrude_map.load_regions = lambda path, name_prop: [(n, g) for n, g in S["prepared"]]
+    # the top-down preview PNG isn't shown anywhere (the page has a live 3D view)
+    extrude_map._preview = lambda *a, **k: None
 
     smallest = min(p.area for _, g in S["prepared"] for p in _parts(g)) * scale ** 2
     min_area = min(float(cfg.get("min_area", 5)), 0.5 * smallest)
@@ -701,21 +928,15 @@ def build(cfg_json):
     # that left hairline splits along shared edges. Instead: group the face's triangles
     # by shared vertices (one group = one physical piece), then rebuild each group's
     # outline from its boundary edges (exact), falling back to a welded union.
-    import networkx as nx
     import trimesh
 
     def face_parts(mesh, z, tol=1e-4):
         v, f = mesh.vertices, mesh.faces
         sel = f[np.all(np.abs(v[f][:, :, 2] - z) < tol, axis=1)]
-        g = nx.Graph()
-        g.add_edges_from(np.vstack([sel[:, [0, 1]], sel[:, [1, 2]]]).tolist())
-        label = {vi: ci for ci, comp in enumerate(nx.connected_components(g)) for vi in comp}
-        groups = {}
-        for t in sel:
-            groups.setdefault(label[t[0]], []).append(t)
+        lab = _vertex_labels(np.vstack([sel[:, [0, 1]], sel[:, [1, 2]]]), len(v))[sel[:, 0]]
         out = []
-        for tris in groups.values():
-            tris = np.array(tris)
+        for c in dict.fromkeys(lab.tolist()):      # groups in order of first appearance
+            tris = sel[lab == c]
             xy = v[tris][:, :, :2]
             want = 0.5 * np.abs(np.cross(xy[:, 1] - xy[:, 0], xy[:, 2] - xy[:, 0])).sum()
             if want <= 0:
@@ -737,15 +958,22 @@ def build(cfg_json):
     # (Hungary at 315mm: re-growing a 1077mm2 lobe at w=4.0), which is fatal here. A
     # 0.01mm simplify before each buffer removes them; waist is reported in 0.1mm steps,
     # so the answer doesn't change.
+    # Same answers, fewer buffers: an erosion still in one piece has no second lobe, and
+    # re-growing only adds area, so two parts already over LOBE settle it without growing.
     def waist(poly, max_w=6.0):
         poly = poly.simplify(0.01, preserve_topology=True)
         for w in np.arange(0.2, max_w + 0.01, 0.1):
             e = poly.buffer(-w / 2)
             if e.is_empty:
                 return w
-            lobes = sorted((q.simplify(0.01, preserve_topology=True).buffer(w / 2) for q in _parts(e)),
+            parts = _parts(e)
+            if len(parts) < 2:
+                continue
+            if sum(q.area > verify_plate.LOBE for q in parts) >= 2:
+                return w
+            lobes = sorted((q.simplify(0.01, preserve_topology=True).buffer(w / 2) for q in parts),
                            key=lambda p: -p.area)
-            if len(lobes) > 1 and lobes[1].area > verify_plate.LOBE:
+            if lobes[1].area > verify_plate.LOBE:
                 return w
         return max_w
 
@@ -783,7 +1011,7 @@ def build(cfg_json):
         "gap": [round(min(p[0] for p in pairs), 2), round(max(p[0] for p in pairs), 2)] if pairs else None,
         "overlaps": [f"{a}/{b}" for _, a, b, ov in pairs if ov > 1e-6],
         "files": {"plate": plate, "zip": zpath, "geojson": src,
-                  "preview": f"{outdir}/{base}_preview.png", "back": f"{outdir}/back_preview.png"},
+                  "back": f"{outdir}/back_preview.png"},
         "stls": [f"{stl_dir}/{fn}" for fn in meshes],
         "min_area": min_area,
     }

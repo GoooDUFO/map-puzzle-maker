@@ -1,0 +1,5 @@
+{
+  "core": ["numpy", "shapely", "pillow"],
+  "build": ["matplotlib", "networkx", "lxml"],
+  "wheels": ["vendor/trimesh-4.12.2-py3-none-any.whl"]
+}
