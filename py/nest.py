@@ -53,6 +53,25 @@ class Piece:
             self._simple[key] = [np.asarray(r.coords)[:-1, :2] for r in (s.exterior, *s.interiors)]
         return self._simple[key]
 
+    def best_angle(self, bw, bh):
+        """(scale, angle) at which the piece alone fits the bed biggest, to 5 degrees."""
+        def fit(d):
+            w, h = self._extent(d)
+            return min(bw / max(w, 1e-12), bh / max(h, 1e-12))
+        return max((fit(d), -d) for d in range(0, 180, 5))
+
+    def add_best_angle(self, bw, bh, hi):
+        """Also try the angle that fits it biggest, when its usual ones fall short of `hi`."""
+        now = max(min(bw / max(w, 1e-12), bh / max(h, 1e-12)) for w, h in self.ext.values())
+        if now >= hi:
+            return
+        s, neg = self.best_angle(bw, bh)
+        if s > now * 1.01:
+            d = float(-neg)
+            self.angles = self.angles + [d]
+            self.all_angles = self.all_angles + [d, d + 180]
+            self.ext.update({a: self._extent(a) for a in (d, d + 180)})
+
     def _extent(self, deg):
         xy = _rotate(np.asarray(self.poly.exterior.coords), deg)
         return xy[:, 0].max() - xy[:, 0].min(), xy[:, 1].max() - xy[:, 1].min()
@@ -183,48 +202,56 @@ class Grid:
                 best = (score, deg, ax, ay, ox, oy, F_m)
         return best
 
-    def pack(self, pieces, order, axis, fine):
-        """One bottom-left-fill pass. Returns {piece index: (deg, tx, ty)}, or None."""
-        F_occ = None
+    def _first_bed(self, pieces, occ, i, angles, axis):
+        """Put piece i on the first bed with room for it (largest pieces come first, so this
+        is first-fit decreasing). Its transform (deg, tx, ty, bed), or None."""
+        for b, F_occ in enumerate(occ):
+            best = self.place(pieces, F_occ, i, angles, axis)
+            if best is not None:
+                _, deg, ax, ay, ox, oy, F_m = best
+                occ[b] = self.add(F_occ, F_m, ax, ay)
+                return deg, ox + ax * self.px, oy + ay * self.px, b
+            if F_occ is None:      # too big for an empty bed: the others won't help
+                return None
+        return None
+
+    def pack(self, pieces, order, axis, fine, beds=1):
+        """One bottom-left-fill pass. Returns {piece index: (deg, tx, ty, bed)}, or None."""
+        occ = [None] * beds
         placed = {}
         for i in order:
             p = pieces[i]
-            best = self.place(pieces, F_occ, i, p.all_angles if fine else p.angles, axis)
-            if best is None:
+            t = self._first_bed(pieces, occ, i, p.all_angles if fine else p.angles, axis)
+            if t is None:
                 return None
-            _, deg, ax, ay, ox, oy, F_m = best
-            F_occ = self.add(F_occ, F_m, ax, ay)
-            placed[i] = (deg, ox + ax * self.px, oy + ay * self.px)
+            placed[i] = t
         return placed
 
-    def extend(self, pieces, known):
+    def extend(self, pieces, known, beds=1):
         """Rebuild a packing found on this grid (transforms, None for pieces it lacks) and
         add the missing pieces in the free space, largest first. The full list of
         transforms, or None if one doesn't fit."""
-        F_occ = None
+        occ = [None] * beds
         out = list(known)
         for i, t in enumerate(known):
             if t is None:
                 continue
-            deg, tx, ty = t
+            deg, tx, ty, b = t
             entry = self.entry(pieces, i, deg)
             if entry is None:
                 return None
             _, ox, oy, F_m = entry
-            F_occ = self.add(F_occ, F_m, int(round((tx - ox) / self.px)), int(round((ty - oy) / self.px)))
+            occ[b] = self.add(occ[b], F_m, int(round((tx - ox) / self.px)), int(round((ty - oy) / self.px)))
         for i in sorted((i for i, t in enumerate(known) if t is None), key=lambda i: -pieces[i].area):
-            best = self.place(pieces, F_occ, i, pieces[i].all_angles, 0)
-            if best is None:
+            out[i] = self._first_bed(pieces, occ, i, pieces[i].all_angles, 0)
+            if out[i] is None:
                 return None
-            _, deg, ax, ay, ox, oy, F_m = best
-            F_occ = self.add(F_occ, F_m, ax, ay)
-            out[i] = (deg, ox + ax * self.px, oy + ay * self.px)
         return out
 
 
 class Nester:
-    """Largest scale at which `polys` (shapely Polygons, planar units) pack on a bed_w x
-    bed_h mm bed. `lo` is a scale known to be worth beating (the map layout's).
+    """Largest scale at which `polys` (shapely Polygons, planar units) pack on `beds` beds
+    of bed_w x bed_h mm, all at that one scale. `lo` is a scale known to be worth beating (the map layout's).
 
     `start` is an optional packing (scale, transforms, cells) from another search over
     the same parts (same `tol`): e.g. the previous one with a removed piece taken out,
@@ -236,12 +263,14 @@ class Nester:
     `tol` simplifies the outlines the masks are drawn from (planar units); keep it the
     same for every search over one map so their packings can be swapped.
 
-    best = (scale, transforms, cells) with one (deg, tx, ty) per poly, meaning: move the
+    best = (scale, transforms, cells) with one (deg, tx, ty, bed) per poly, meaning: move the
     poly's centre `c` (see `centres`) to the origin, rotate by deg, multiply by scale, add
     (tx, ty). cells is the grid it was found on."""
 
-    def __init__(self, polys, bed_w, bed_h, lo, clearance=0.6, start=None, seed=1, limit=None, tol=None):
+    def __init__(self, polys, bed_w, bed_h, lo, clearance=0.6, start=None, seed=1, limit=None, tol=None,
+                 beds=1):
         self.bw, self.bh, self.lo, self.clearance = bed_w, bed_h, lo, clearance
+        self.beds = beds
         if tol is None:
             tol = 0.1 / max(lo, 1e-9)
         self.pieces = [Piece(p, tol) for p in polys]
@@ -251,17 +280,16 @@ class Nester:
 
         # the most it could be: pieces can't cover more of the bed than exists, and the
         # biggest one must fit in its best rotation
-        hi = math.sqrt(0.95 * bed_w * bed_h / total)
-        for p in self.pieces:
-            fit = max(min(bed_w / max(ew, 1e-12), bed_h / max(eh, 1e-12)) for ew, eh in p.ext.values())
-            hi = min(hi, fit)
-        self.hi = hi
+        self.area_hi = math.sqrt(0.95 * beds * bed_w * bed_h / total)
+        self.hi = hi = self._ceiling()
+        if beds > 1 and hi <= lo * 1.001:
+            hi = self._turn_big_pieces()
         self.best = None
         self.extended = 0
         if start is not None and start[0] >= lo:
             scale, known, cells = start
             if any(t is None for t in known):
-                full = Grid(bed_w, bed_h, cells, scale, clearance).extend(self.pieces, known)
+                full = Grid(bed_w, bed_h, cells, scale, clearance).extend(self.pieces, known, beds)
                 self.extended = sum(t is None for t in known) if full is not None else 0
             else:
                 full = list(known)
@@ -274,6 +302,18 @@ class Nester:
         self.spent, self.limit = 0.0, limit
         self._gen = self.run()
 
+    def _ceiling(self):
+        return min(self.area_hi, *(max(min(self.bw / max(w, 1e-12), self.bh / max(h, 1e-12))
+                                       for w, h in p.ext.values()) for p in self.pieces))
+
+    def _turn_big_pieces(self):
+        """With several beds there's often room to spare and one big piece (Xinjiang) sets
+        the size. Give the pieces that do a slanted angle that fits them bigger."""
+        for p in self.pieces:
+            p.add_best_angle(self.bw, self.bh, self.area_hi)
+        self.hi = self._ceiling()
+        return self.hi
+
     # ------------------------------------------------------------------ search
 
     def _attempt(self, orders, scale, cells, fine):
@@ -281,7 +321,7 @@ class Nester:
         for order in orders:
             for axis in (0, 1):
                 self.attempts += 1
-                res = grid.pack(self.pieces, order, axis, fine)
+                res = grid.pack(self.pieces, order, axis, fine, self.beds)
                 yield res
                 if res is not None:
                     return
@@ -326,6 +366,11 @@ class Nester:
         if self.best is not None:
             # resuming from a known packing (found on the finest grid): coarser grids
             # can't beat it, so look just above it on the finest one
+            if self.beds > 1:
+                # several beds: islands join early, while the search they interrupt is
+                # still far from done, so look well above it too
+                start = self.best[0]
+                yield from self._search(start, min(hi, start * 1.35), fine, True, 5, orders)
             start = self.best[0]
             yield from self._search(start, min(hi, start * 1.08), finest, True, 3, orders)
         else:
@@ -342,8 +387,16 @@ class Nester:
         if self.best is None:
             return
 
-        # keep nudging the scale up with new piece orders; halve the step after a run of
-        # misses, and call it converged once even small steps keep missing
+        yield from self._nudge(finest)
+        if self.beds > 1 and self.best[0] >= hi * 0.97 and self._turn_big_pieces() > hi * 1.01:
+            start = self.best[0]
+            yield from self._search(start, min(self.hi, start * 1.25), fine, True, 5, orders)
+            yield from self._nudge(finest)
+
+    def _nudge(self, finest):
+        """Keep nudging the scale up with new piece orders; halve the step after a run of
+        misses, and call it converged once even small steps keep missing."""
+        hi = self.hi
         step, misses = 1.008, 0
         while self.best[0] < hi * 0.995:
             trial = min(hi, self.best[0] * step)

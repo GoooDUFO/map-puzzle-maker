@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..800&display=swap">
-  <link rel="stylesheet" href="style.css?v=8">
+  <link rel="stylesheet" href="style.css?v=9">
   <script type="importmap">
     {"imports": {
       "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
@@ -95,6 +95,18 @@
           <label>Bed width, mm <input id="bed-w" type="number" value="200" min="40" max="1000" step="1"></label>
           <label>Bed depth, mm <input id="bed-h" type="number" value="200" min="40" max="1000" step="1"></label>
         </div>
+        <div id="suggest" class="suggest" hidden></div>
+        <label>Split over
+          <select id="files">
+            <option value="1">1 file</option>
+            <option value="2">2 files</option>
+            <option value="3">3 files</option>
+            <option value="4">4 files</option>
+            <option value="5">5 files</option>
+            <option value="6">6 files</option>
+          </select>
+        </label>
+        <p id="files-hint" class="hint mode-hint" hidden>Print one file after another. They all share one scale, so tiles from different files still fit together.</p>
         <label>Arrangement
           <select id="mode">
             <option value="map">Map: pieces in their real positions</option>
@@ -155,11 +167,11 @@
         <div class="table-wrap tall"><table id="check"><thead><tr>
           <th>Tile</th><th class="r">Label mm</th><th class="r">Waist mm</th><th class="r">Area mm²</th><th>Extra pieces</th>
         </tr></thead><tbody></tbody></table></div>
-        <div class="shots"><figure><img id="img-back" alt="Back of the plate, mirrored so the names read"><figcaption>Back, as you'll read it</figcaption></figure></div>
+        <div class="shots" id="shots"></div>
       </div>
       <div class="pane" id="pane-log" hidden><pre id="log"></pre></div>
     </section>
   </main>
-  <script type="module" src="app.js?v=8"></script>
+  <script type="module" src="app.js?v=9"></script>
 </body>
 </html>

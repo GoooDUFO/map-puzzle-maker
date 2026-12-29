@@ -32,7 +32,7 @@ let worker, seq = 0;
 const pending = new Map();
 
 function startWorker() {
-  worker = new Worker("worker.js?v=8");
+  worker = new Worker("worker.js?v=9");
   worker.onmessage = (e) => {
     const m = e.data;
     if (m.type === "status") return setEngine(m.text);
@@ -244,6 +244,7 @@ async function loadText(text, nameProp, base, meta) {
   }
   Object.assign(state, { text, nameProp, base, features: info.features, overrides: {}, build: null });
   renderSourceInfo(info, meta);
+  resetSplit();
   await runMatch();
   ["#step-names", "#step-layout", "#step-build"].forEach((s) => show($(s)));
   show($("#downloads"), false);
@@ -334,14 +335,51 @@ const schedulePrepare = (ms = 250) => {
   prepTimer = setTimeout(() => { prepTimer = null; runPrepare(); }, ms);
 };
 // settings keep the pieces you've removed or added back; only loading new data clears them
-["#printer", "#bed-w", "#bed-h", "#margin", "#island", "#move", "#fill", "#mode"].forEach((s) =>
+["#printer", "#bed-w", "#bed-h", "#margin", "#island", "#move", "#fill", "#mode", "#files"].forEach((s) =>
   $(s).addEventListener("input", () => schedulePrepare()));
+$("#files").addEventListener("input", () => show($("#files-hint"), +$("#files").value > 1));
 $("#mode").addEventListener("input", () => {
+  suggestedFrom = null;             // picked by hand: a new country keeps it
   const packed = $("#mode").value === "packed";
   show($("#mode-hint"), packed);
   $("#move").disabled = packed;     // packing moves everything anyway
   $("#move").closest("label").style.opacity = packed ? 0.5 : "";
 });
+
+// Very large countries on a small bed: offer several files, packed. One click sets both;
+// loading another country puts the arrangement back to what it was.
+let suggestedFrom = null;
+function setChoice(sel, value) {
+  $(sel).value = value;
+  $(sel).dispatchEvent(new Event("input"));
+}
+
+function renderSuggest(prep) {
+  const s = prep.suggest, el = $("#suggest");
+  show(el, !!s);
+  if (!s) return;
+  const why = s.big
+    ? `This country is very large for a ${bedSize().join(" × ")} mm bed.`
+    : `${s.tiny} tiles are too small to print well on one plate.`;
+  el.innerHTML = `<p>${why} Split over ${s.files} files, the pieces would print about ${Math.round(s.gain_pct / 10) * 10}% bigger.</p>
+    <button type="button" data-files="${s.files}">Split into ${s.files} optimized files</button>`;
+}
+
+$("#suggest").addEventListener("click", (e) => {
+  const files = e.target.dataset && e.target.dataset.files;
+  if (!files) return;
+  const was = $("#mode").value;
+  setChoice("#files", files);
+  if (was !== "packed") {
+    setChoice("#mode", "packed");
+    suggestedFrom = was;
+  }
+});
+
+function resetSplit() {
+  if (suggestedFrom) setChoice("#mode", suggestedFrom);
+  setChoice("#files", "1");
+}
 
 // printer picker: presets grouped by maker, plus a custom size; remembered per browser
 (function initPrinters() {
@@ -395,7 +433,7 @@ async function runPrepare() {
     const prep = await call("prepare", {
       assign: state.assign, bed_w: bedSize()[0], bed_h: bedSize()[1],
       margin: Math.max(+$("#margin").value || 0, 0), island_mm2: +$("#island").value || 0,
-      move_far: $("#move").checked, fill_holes: $("#fill").checked, overrides: state.overrides, mode,
+      move_far: $("#move").checked, fill_holes: $("#fill").checked, overrides: state.overrides, mode, files: +$("#files").value,
     });
     if (token === prepToken) {
       showPrep(prep);
@@ -422,6 +460,7 @@ async function runPrepare() {
 function showPrep(prep) {
   state.prep = prep;
   renderMap(prep);
+  renderSuggest(prep);
   renderLayoutInfo(prep);
 }
 
@@ -457,6 +496,40 @@ function warmBuild() {
   call("warm", {}).catch(() => (warmed = false));
 }
 
+// several beds side by side, in the number of columns that shows them biggest
+function bedGrid(n, bw, bh) {
+  const box = $("#pane-layout").getBoundingClientRect();
+  const ratio = box.width && box.height ? box.width / box.height : 1.3;
+  const gap = Math.max(bw, bh) * 0.07, head = Math.max(bw, bh) * 0.09;
+  let best = null;
+  for (let cols = 1; cols <= n; cols++) {
+    const rows = Math.ceil(n / cols);
+    const w = cols * (bw + gap) - gap, h = rows * (bh + gap + head) - gap;
+    const zoom = Math.min(ratio / w, 1 / h);
+    if (!best || zoom > best.zoom) best = { zoom, cols, w, h };
+  }
+  best.at = (i) => [(i % best.cols) * (bw + gap), Math.floor(i / best.cols) * (bh + gap + head) + head];
+  return { ...best, head };
+}
+
+function renderFiles(prep) {
+  const svg = $("#map"), n = prep.units.length;
+  const [bw, bh] = prep.bed;
+  const grid = bedGrid(prep.files.length, bw, bh), pad = Math.max(bw, bh) * 0.03;
+  svg.setAttribute("viewBox", `${-pad} ${-pad} ${grid.w + 2 * pad} ${grid.h + 2 * pad}`);
+  const paths = prep.files.map(() => "");
+  prep.units.forEach((u, i) => {
+    for (const p of u.parts)
+      if (p.d) paths[p.bed] += `<path d="${p.d}" class="${p.moved ? "moved" : "kept"}" fill="${palette(i, n)}" data-u="${i}" data-id="${esc(p.id)}"/>`;
+  });
+  svg.innerHTML = prep.files.map((f, i) => {
+    const [x, y] = grid.at(i);
+    return `<g transform="translate(${x} ${y})"><text class="bed-name" x="0" y="${-grid.head * 0.3}" font-size="${grid.head * 0.58}">File ${i + 1}</text>
+      <rect class="bed" width="${bw}" height="${bh}" rx="${Math.max(bw, bh) * 0.01}" vector-effect="non-scaling-stroke"/>
+      <g transform="translate(0 ${bh}) scale(1 -1)">${paths[i]}</g></g>`;
+  }).join("");
+}
+
 function renderMap(prep) {
   const svg = $("#map");
   const n = prep.units.length;
@@ -464,10 +537,11 @@ function renderMap(prep) {
   const [bw, bh] = prep.bed;
   // the bed fills the view; the plate sits centred on it, as the slicer would place it
   const pad = Math.max(bw, bh) * 0.03;
-  svg.setAttribute("viewBox", `${-pad} ${-pad} ${bw + 2 * pad} ${bh + 2 * pad}`);
+  if (prep.files) renderFiles(prep);
+  else svg.setAttribute("viewBox", `${-pad} ${-pad} ${bw + 2 * pad} ${bh + 2 * pad}`);
   let html = `<rect class="bed" x="0" y="0" width="${bw}" height="${bh}" rx="${Math.max(bw, bh) * 0.01}" vector-effect="non-scaling-stroke"/>`;
   html += `<g transform="translate(${(bw - w) / 2} ${bh - (bh - h) / 2}) scale(1 -1)">`;
-  prep.units.forEach((u, i) => {
+  if (!prep.files) prep.units.forEach((u, i) => {
     const col = palette(i, n);
     for (const p of u.parts) {
       if (!p.d) continue;     // left out of a packed bed: it's only in the list
@@ -475,8 +549,8 @@ function renderMap(prep) {
       html += `<path d="${p.d}" class="${cls}" fill="${col}" data-u="${i}" data-id="${esc(p.id)}"/>`;
     }
   });
-  svg.innerHTML = html + "</g>";
-  $("#bed-label").textContent = `${printerName()} bed, ${bw} × ${bh} mm`;
+  if (!prep.files) svg.innerHTML = html + "</g>";
+  $("#bed-label").textContent = `${printerName()} bed, ${bw} × ${bh} mm${prep.files ? " each" : ""}`;
   $("#legend").classList.toggle("is-packed", prep.packed);
   show($("#empty"), false);
   show(svg);
@@ -546,23 +620,35 @@ $("#left-out").addEventListener("click", (e) => {
 });
 
 function renderLayoutInfo(prep) {
-  const rows = [
+  const rows = prep.files ? [
+    ["Files", `${prep.files.length}, each for a ${prep.bed[0]} × ${prep.bed[1]} bed`],
+    ["Assembled map", `${fmt(prep.assembled[0])} × ${fmt(prep.assembled[1])} mm`],
+    ["Scale", `${fmt(prep.scale)} mm per degree`],
+    ["Pieces", prep.units.filter((u) => u.parts.some((p) => p.kept)).length],
+  ] : [
     [prep.packed ? "On the bed" : "Plate", `${fmt(prep.plate[0])} × ${fmt(prep.plate[1])} mm on a ${prep.bed[0]} × ${prep.bed[1]} bed`],
     ...(prep.packed ? [["Assembled map", `${fmt(prep.assembled[0])} × ${fmt(prep.assembled[1])} mm`]] : []),
     ["Scale", `${fmt(prep.scale)} mm per degree`],
     ["Pieces", prep.units.filter((u) => u.parts.some((p) => p.kept)).length],
   ];
   let html = rows.map(([k, v]) => `<div class="kv"><span>${k}</span><span>${v}</span></div>`).join("");
-  if (prep.packed && prep.pack_gain_pct > 0.05)
+  if (prep.files) {
+    const wanted = +$("#files").value;
+    html += prep.pack_gain_pct > 3
+      ? `<div class="note good">Tiles print ${fmt(prep.pack_gain_pct, 0)}% bigger than as a map on one plate</div>`
+      : `<div class="note warn">Splitting barely helps here. The biggest region already sets the size.</div>`;
+    if (prep.files.length < wanted) html += `<div class="note">Everything fits on ${prep.files.length} at this size, so there ${prep.files.length === 1 ? "is 1 file" : `are ${prep.files.length} files`}, not ${wanted}.</div>`;
+    html += `<details><summary>What's in each file</summary>${prep.files.map((f, i) => `<p><b>File ${i + 1}</b> ${f.units.map(esc).join(", ")}</p>`).join("")}</details>`;
+  } else if (prep.packed && prep.pack_gain_pct > 0.05)
     html += `<div class="note good">Tiles print ${fmt(prep.pack_gain_pct, 0)}% bigger than in the map layout</div>`;
   if (prep.packed && prep.refining)
     html += `<div class="note">Still looking for a bigger fit. Keep clicking or build any time; the best layout so far is shown.</div>`;
   if (prep.pack_failed)
-    html += `<div class="note warn">Packing couldn't beat the map layout here, so this is still the map layout.</div>`;
+    html += `<div class="note warn">Packing couldn't beat the map layout here, so this is ${prep.files ? "the map, split" : "still the map layout"}.</div>`;
   if (prep.turned) html += `<div class="note">The map fits bigger with the bed turned sideways. Rotate the plate 90° in your slicer.</div>`;
   for (const m of prep.moved)
     html += `<div class="note good">Moved ${esc(m.units.join(", "))} ${fmt(m.km, 0)} km closer</div>`;
-  if (!prep.packed && prep.gain_pct > 0.05) html += `<div class="note good">Moving parts makes the whole print ${fmt(prep.gain_pct, 0)}% bigger</div>`;
+  if (!prep.packed && !prep.files && prep.gain_pct > 0.05) html += `<div class="note good">Moving parts makes the whole print ${fmt(prep.gain_pct, 0)}% bigger</div>`;
   if (prep.filled_holes) html += `<div class="kv"><span>Holes filled</span><span>${prep.filled_holes}</span></div>`;
   const tiny = prep.units.filter((u) => u.mm2 > 0 && u.mm2 < KEP).sort((a, b) => a.mm2 - b.mm2);
   if (tiny.length)
@@ -594,7 +680,7 @@ $("#build").addEventListener("click", async () => {
     renderCheck(rep);
     ["model", "check"].forEach((t) => (document.querySelector(`[data-tab=${t}]`).disabled = false));
     selectTab("model");
-    viewer.load(rep, state.prep.units.map((u) => u.name));
+    viewer.load(rep, state.prep.units.map((u) => u.name), state.prep.bed);
   } catch (e) {
     showError($("#build-error"), `Build failed: ${shortError(e)}`);
     await recover(e);
@@ -620,12 +706,22 @@ function blobLink(data, type, name, label, cls = "") {
 function renderDownloads(rep) {
   urls.splice(0).forEach((u) => URL.revokeObjectURL(u));
   const b = state.base;
-  $("#downloads").innerHTML =
-    blobLink(rep.data.plate, "model/3mf", `${b}_plate.3mf`, "Download plate (.3mf)", "main") +
+  const n = rep.n_files || 1;
+  const plates = n === 1
+    ? blobLink(rep.data.plate, "model/3mf", `${b}_plate.3mf`, "Download plate (.3mf)", "main")
+    : blobLink(rep.data.all, "application/zip", `${b}_${n}_files.zip`, `Download all ${n} files (.zip)`, "main") +
+      Array.from({ length: n }, (_, i) =>
+        blobLink(rep.data[`plate${i + 1}`], "model/3mf", `${b}_${i + 1}_of_${n}.3mf`, `File ${i + 1} (.3mf)`)).join("");
+  $("#downloads").innerHTML = plates +
     blobLink(rep.data.zip, "application/zip", `${b}_stl.zip`, "STL per tile (.zip)") +
     blobLink(rep.data.geojson, "application/geo+json", `${b}_prepared.geojson`, "Prepared GeoJSON");
   show($("#downloads"));
-  $("#img-back").src = URL.createObjectURL(new Blob([rep.data.back], { type: "image/png" }));
+  const backs = n === 1 ? [rep.data.back] : Array.from({ length: n }, (_, i) => rep.data[`back${i + 1}`]);
+  $("#shots").innerHTML = backs.map((d, i) => {
+    const url = URL.createObjectURL(new Blob([d], { type: "image/png" }));
+    urls.push(url);
+    return `<figure><img src="${url}" alt="Back of the plate, mirrored so the names read"><figcaption>${n > 1 ? `File ${i + 1}, back` : "Back"}, as you'll read it</figcaption></figure>`;
+  }).join("");
 }
 
 function renderCheck(rep) {
@@ -645,6 +741,7 @@ function renderCheck(rep) {
     html += `<div class="kv"><span>Spacing on the bed</span><span>${rep.bed_spacing === null ? "1 mm or more" : `${rep.bed_spacing} mm at the closest`}</span></div>`;
     if (rep.bed_overlaps.length) html += `<div class="note bad">Touching on the bed: ${rep.bed_overlaps.map(esc).join(", ")}</div>`;
   }
+  if (rep.missing.length) html += `<div class="note warn">Too small to print at this size, so left out: ${rep.missing.map(esc).join(", ")}</div>`;
   if (rep.faint.length) html += `<div class="note warn">Labels under ${FAINT} mm may print blank: ${rep.faint.map(pretty).map(esc).join(", ")}</div>`;
   if (extras.length) html += `<div class="note">${extras.length} tile${extras.length > 1 ? "s have" : " has"} extra loose pieces (islands or exclaves). They print unlabelled.</div>`;
   $("#check-summary").innerHTML = html;
@@ -693,7 +790,7 @@ const viewer = (() => {
     camera.updateProjectionMatrix();
   }
 
-  function load(rep, unitNames) {
+  function load(rep, unitNames, bed) {
     if (!renderer) init();
     if (group) {
       scene.remove(group);
@@ -704,11 +801,18 @@ const viewer = (() => {
     const index = new Map(unitNames.map((n, i) => [safeName(n) + ".stl", i]));
     // a packed plate has one object per physical piece, coloured by its region
     for (const [file, unit] of rep.pieces || []) index.set(file, unitNames.indexOf(unit));
+    // several files: lay the beds out side by side
+    const n = rep.n_files || 1, grid = bedGrid(n, bed[0], bed[1]);
+    const bedOf = new Map((rep.pieces || []).map(([file, , b]) => [file, b]));
     const box = new THREE.Box3();
     for (const s of rep.stlData) {
       const geo = loader.parse(s.data.buffer.slice(s.data.byteOffset, s.data.byteOffset + s.data.byteLength));
       const i = index.get(s.file) ?? 0;
       const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: palette(i, unitNames.length), roughness: 0.75 }));
+      if (n > 1) {
+        const [x, y] = grid.at(bedOf.get(s.file) || 0);
+        geo.translate(x, -y, 0);
+      }
       group.add(mesh);
       geo.computeBoundingBox();
       box.union(geo.boundingBox);

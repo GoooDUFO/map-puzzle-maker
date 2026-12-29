@@ -47,7 +47,7 @@ const ready = (async () => {
     messageCallback: (m) => /^Loading /.test(m) && status(m),
   });
   py.FS.mkdirTree("/py");
-  await Promise.all(["webapp.py", "extrude_map.py", "verify_plate.py", "nest.py"].map(async (f) => {
+  await Promise.all(["webapp.py", "extrude_map.py", "verify_plate.py", "nest.py", "split.py"].map(async (f) => {
     const r = await fetch(`py/${f}`, { cache: "no-cache" });
     if (!r.ok) throw new Error(`could not load py/${f}`);
     py.FS.writeFile(`/py/${f}`, await r.text());
@@ -56,7 +56,7 @@ const ready = (async () => {
   py.runPython('import sys; sys.path.insert(0, "/py")');
   app = py.pyimport("webapp");
   app.set_logger((t) => postMessage({ type: "log", text: t }));
-  py.runPython("import nest");
+  py.runPython("import nest, split");
   status("ready");
 })();
 

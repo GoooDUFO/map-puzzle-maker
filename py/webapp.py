@@ -346,16 +346,22 @@ def _bbox(geoms):
     return b[:, 0].min(), b[:, 1].min(), b[:, 2].max(), b[:, 3].max()
 
 
-def _place_group(fixed, fixed_bb, comp, comp_bb, clear_u, bw=1.0, bh=1.0, n=70):
+def _place_group(fixed, fixed_bb, comp, comp_bb, clear_u, bw=1.0, bh=1.0, n=70, scale=None):
     """Translation (dx, dy) for `comp` that gives the largest print on a bw x bh bed, i.e.
     minimises max(W / bw, H / bh) of the combined bbox, keeping `clear_u` from `fixed`.
     Among exact ties, the one nearest the true position wins (distance 0 = stay put).
-    `fixed` and `comp` are simplified outlines; the bboxes are the exact ones."""
+    `fixed` and `comp` are simplified outlines; the bboxes are the exact ones.
+    With `scale` (mm per unit) the size is settled: it returns the spot nearest the true
+    position that stays on the bed at that scale, or None if there isn't one."""
     cx0, cy0, cx1, cy1 = comp_bb
     cw, ch = cx1 - cx0, cy1 - cy0
     fx0, fy0, fx1, fy1 = fixed_bb
     fw, fh = fx1 - fx0, fy1 - fy0
     rel = max(fw / bw, fh / bh)          # the fixed part's fill of the bed, the floor
+    if scale is not None:
+        if rel * scale > 1 + 1e-9:
+            return None
+        rel = 1.0 / scale
     span = max(fw, fh)
     ex, ey = max(0.0, rel * bw - fw) + clear_u, max(0.0, rel * bh - fh) + clear_u
     xs = np.linspace(fx0 - cw - ex, fx1 + ex, n)
@@ -374,8 +380,12 @@ def _place_group(fixed, fixed_bb, comp, comp_bb, clear_u, bw=1.0, bh=1.0, n=70):
         H = np.maximum(fy1, Y + ch) - np.minimum(fy0, Y)
         score = np.round(np.maximum(W / bw, H / bh) / rel, 9)
         dist = np.hypot(X - cx0, Y - cy0)
-        order = np.lexsort((dist, score))
-        for chunk in np.array_split(order, max(1, len(order) // 400)):
+        if scale is not None:            # anywhere on the bed is as good; nearest wins
+            on = np.flatnonzero(score <= 1 + 1e-9)
+            order = on[np.argsort(dist[on], kind="stable")]
+        else:
+            order = np.lexsort((dist, score))
+        for chunk in np.array_split(order, max(1, len(order) // 400)) if len(order) else ():
             moved = [translate(comp_s, X[j] - cx0, Y[j] - cy0) for j in chunk]
             hit = shapely.intersects(guard, np.array(moved, dtype=object))
             for j, h in zip(chunk, hit):
@@ -383,9 +393,11 @@ def _place_group(fixed, fixed_bb, comp, comp_bb, clear_u, bw=1.0, bh=1.0, n=70):
                     return X[j], Y[j], score[j], dist[j]
         return cx0, cy0, None, 0.0
 
+    if scale is not None and pick(np.array([cx0]), np.array([cy0]))[2] is not None:
+        return 0.0, 0.0                  # it can stay where it is
     bx, by, bs, _ = pick(X, Y)
     if bs is None:
-        return 0.0, 0.0
+        return None if scale is not None else (0.0, 0.0)
     # refine near the winner: same score, closer to the true spot
     step_x, step_y = xs[1] - xs[0], ys[1] - ys[0]
     rx = np.linspace(bx - step_x, bx + step_x, 15)
@@ -447,6 +459,7 @@ def _base(assign, fill_holes):
     bb = _bbox(list(units.values()))
     k = math.cos(math.radians((bb[1] + bb[3]) / 2.0))
     units = {u: shapely.affinity.affine_transform(g, [k, 0, 0, 1, 0, 0]) for u, g in units.items()}
+    units = _own_latitude(units, k)
     parts = {u: sorted(_parts(g), key=lambda p: -p.area) for u, g in units.items()}
     pid_geom = {f"{u}#{i}": p for u, ps in parts.items() for i, p in enumerate(ps)}
     allb = _bbox(list(pid_geom.values()))
@@ -455,6 +468,29 @@ def _base(assign, fill_holes):
             "simple": {}, "hull": {}}
     S["base"] = base
     return base
+
+
+def _own_latitude(units, k, far=3.0, off=0.10):
+    """One east-west factor k can't suit regions in very different latitudes: with the US
+    file's k (set by a map reaching from Samoa to the Arctic) Alaska came out twice as
+    wide as it is. Groups of regions more than `far` degrees apart share no border, so
+    each can use the factor of its own latitude. Maps where no region is more than `off`
+    out, or that are all one group, are left exactly as they were."""
+    names = list(units)
+    lat = [math.cos(math.radians((units[u].bounds[1] + units[u].bounds[3]) / 2)) for u in names]
+    if all(abs(c / k - 1) <= off for c in lat):
+        return units
+    groups = _components([shapely.box(*units[u].bounds) for u in names], far)
+    if len(groups) < 2:
+        return units
+    out = dict(units)
+    for c in groups:
+        x0, y0, x1, y1 = _bbox([units[names[i]] for i in c])
+        f = math.cos(math.radians((y0 + y1) / 2)) / k
+        if abs(f - 1) > 0.02:
+            for i in c:
+                out[names[i]] = shapely.affinity.scale(units[names[i]], f, 1.0, origin=((x0 + x1) / 2, 0))
+    return out
 
 
 def _simple(base, pid, tol):
@@ -469,6 +505,165 @@ def _simple(base, pid, tol):
             hit = g
         base["simple"][key] = hit
     return hit
+
+
+def _outline(base, pids, tol, dx=0.0, dy=0.0):
+    g = unary_union([_simple(base, p, tol) for p in pids])
+    return translate(g, dx, dy) if dx or dy else g
+
+
+def _plan_split(base, ids, files, bw, bh, scale, move, clear_mm):
+    """Share the kept parts between up to `files` beds at the largest common scale, in real
+    positions. Returns (scale, [{pid: (dx, dy)} per bed]).
+
+    Two ways, best one wins: windows over the whole map as it lies (nothing moves), or
+    windows over the main landmass only, with far-off groups moved to wherever a bed still
+    has room, on a bed of their own if need be."""
+    import split
+
+    geom, bounds = base["geom"], base["bounds"]
+    pids = sorted(ids)
+    clear_u = clear_mm / scale
+    tree = shapely.STRtree([geom[p] for p in pids])
+    a, b = tree.query([geom[p] for p in pids], predicate="dwithin", distance=clear_u)
+    touch = list(zip(a.tolist(), b.tolist()))
+    comp_of = list(range(len(pids)))         # landmasses: parts linked by near neighbours
+
+    def root(i):
+        while comp_of[i] != i:
+            comp_of[i] = comp_of[comp_of[i]]
+            i = comp_of[i]
+        return i
+    for i, j in touch:
+        comp_of[root(i)] = root(j)
+
+    # an atom is what can't be split: one region's parts on one landmass
+    atoms, atom_of = {}, []
+    for i, p in enumerate(pids):
+        key = (root(i), p.rsplit("#", 1)[0])
+        atoms.setdefault(key, []).append(p)
+        atom_of.append(key)
+    keys = list(atoms)
+    num = {key: i for i, key in enumerate(keys)}
+    boxes = np.array([split.union_box(np.array([bounds[p] for p in atoms[key]])) for key in keys])
+    areas = np.array([sum(geom[p].area for p in atoms[key]) for key in keys])
+    near = [set() for _ in keys]
+    for i, j in touch:
+        if atom_of[i] != atom_of[j]:
+            near[num[atom_of[i]]].add(num[atom_of[j]])
+    by_unit = {}
+    for i, (_, u) in enumerate(keys):        # a region's islands count as its neighbours
+        by_unit.setdefault(u, []).append(i)
+    for group in by_unit.values():
+        for i in group:
+            near[i].update(j for j in group if j != i)
+
+    def windows(idx, n):
+        s, groups = split.best_cover(boxes[idx], n, bw, bh)
+        local = {int(g): i for i, g in enumerate(idx)}
+        links = [{local[j] for j in near[int(g)] if j in local} for g in idx]
+        return s, [idx[g] for g in split.tidy(groups, boxes[idx], areas[idx], links, bw, bh, s)]
+
+    s, groups = windows(np.arange(len(keys)), files)
+    best = (s, [{p: (0.0, 0.0) for i in g for p in atoms[keys[i]]} for g in groups])
+    lands = {}
+    for i, (c, _) in enumerate(keys):
+        lands.setdefault(c, []).append(i)
+    lands = sorted(lands.values(), key=lambda c: -sum(areas[i] for i in c))
+    if not move or len(lands) < 2:
+        return best
+    main, rest = np.array(lands[0]), lands[1:]
+    far = []
+    for c in rest:
+        box = split.union_box(boxes[c])
+        far.append((box, [p for i in c for p in atoms[keys[i]]], {keys[i][1] for i in c}))
+    far.sort(key=lambda f: -max(f[0][2] - f[0][0], f[0][3] - f[0][1]))
+    cap = min(split.fit(f[0], bw, bh) for f in far)
+    cap = min(cap, math.sqrt(0.95 * files * bw * bh / areas.sum()))
+    tol = 0.3 / scale
+    outlines = [_outline(base, f[1], tol) for f in far]
+
+    def settle(groups, s):
+        """Every far group on some bed at scale s, or None."""
+        beds = []
+        for g in groups:
+            ps = [p for i in g for p in atoms[keys[i]]]
+            beds.append([_outline(base, ps, tol), split.union_box(boxes[g]), {p: (0.0, 0.0) for p in ps}])
+        for (box, ps, us), shape_ in zip(far, outlines):
+            def away(bed):
+                bb = bed[1]
+                same = any(p.rsplit("#", 1)[0] in us for p in bed[2])
+                return (not same, math.hypot((box[0] + box[2] - bb[0] - bb[2]) / 2, (box[1] + box[3] - bb[1] - bb[3]) / 2))
+            for bed in sorted(beds, key=away):
+                spot = None
+                for w, h in split.sizes(bw, bh):
+                    spot = _place_group(bed[0], bed[1], shape_, box, clear_mm / s, w, h, n=36, scale=s)
+                    if spot is not None:
+                        break
+                if spot is not None:
+                    dx, dy = spot
+                    bed[0] = unary_union([bed[0], translate(shape_, dx, dy)])
+                    bb = bed[1]
+                    bed[1] = (min(bb[0], box[0] + dx), min(bb[1], box[1] + dy),
+                              max(bb[2], box[2] + dx), max(bb[3], box[3] + dy))
+                    bed[2].update({p: (dx, dy) for p in ps})
+                    break
+            else:
+                if len(beds) >= files:
+                    return None
+                beds.append([shape_, box, {p: (0.0, 0.0) for p in ps}])
+        return [b[2] for b in beds]
+
+    for m in range(files, 0, -1):
+        s, groups = windows(main, m)
+        lo, hi = best[0] * 1.02, min(s, cap)
+        if hi <= lo:
+            continue
+        trial = hi
+        for _ in range(5):
+            beds = settle(groups, trial)
+            if beds is None:
+                hi = trial
+            else:
+                best = (trial, beds)
+                lo = trial
+            if hi / lo < 1.01:
+                break
+            trial = (lo + hi) / 2
+    return best
+
+
+SMALL_BED = 240.0     # mm: up to this, a printer counts as small for the split suggestion
+BIG_KM2 = 1.8e6       # a country this large is worth splitting on a small bed
+TINY = 10.5           # mm2: the smallest tile printed so far (Cambodia/Kep)
+
+
+def _suggest_split(base, ids, scale, uw, uh, files=3):
+    """Whether to suggest several files: a very large country on a small bed, or any map
+    with several tiles too small to print, as long as splitting really makes the pieces
+    bigger. The gain is an estimate: the packer usually covers about 60% of the beds."""
+    geom = base["geom"]
+    km2 = sum(geom[p].area for p in ids) * KM_PER_DEG ** 2
+    per_unit = {}
+    for p in ids:
+        u = p.rsplit("#", 1)[0]
+        per_unit[u] = per_unit.get(u, 0.0) + geom[p].area * scale ** 2
+    tiny = int(sum(a < TINY for a in per_unit.values()))
+    big = km2 >= BIG_KM2 and min(uw, uh) <= SMALL_BED
+    if len(per_unit) < 2 or not (big or tiny >= 3):
+        return None
+    est = math.sqrt(0.6 * files * uw * uh / sum(geom[p].area for p in ids))
+    turn = np.radians(np.arange(0, 180, 5))
+    for p in sorted(ids, key=lambda p: -geom[p].area)[:8]:     # the biggest pieces fit whole
+        hull = base["hull"].setdefault(p, geom[p].convex_hull)
+        c = np.asarray(hull.exterior.coords)
+        w = np.ptp(np.outer(c[:, 0], np.cos(turn)) - np.outer(c[:, 1], np.sin(turn)), axis=0)
+        h = np.ptp(np.outer(c[:, 0], np.sin(turn)) + np.outer(c[:, 1], np.cos(turn)), axis=0)
+        est = min(est, float(np.max(np.minimum(uw / w, uh / h))))
+    if est < 1.25 * scale:
+        return None
+    return {"files": files, "gain_pct": round(100 * (est / scale - 1)), "tiny": tiny,
+            "big": bool(big), "km2": round(km2)}
 
 
 def prepare(cfg_json):
@@ -579,12 +774,14 @@ def prepare(cfg_json):
     # optimized arrangement: same pieces at one shared scale, packed across the bed
     S["pack"] = None
     packed = refining = False
+    files = max(1, min(int(cfg.get("files", 1)), 6))
+    bed_of = {}           # which file each part goes to, when there are several
     if cfg.get("mode") == "packed":
         # a bigger scale lifts more islands over the mm2 filter; each round fits them
         # into the packing it has (same scale) or, if they don't fit, packs afresh
         kept, nr = ids, None
         for _ in range(4):
-            nr = _nester(base, kept, map_scale, uw, uh)
+            nr = _nester(base, kept, map_scale, uw, uh, files)
             if nr.best is None:
                 break
             again = kept_ids(nr.best[0])
@@ -596,7 +793,8 @@ def prepare(cfg_json):
             names, cs = nr.names, nr.centres
             refining = not nr.done
             matrix = {}
-            for pid, (deg, tx, ty), (cx, cy) in zip(names, tr, cs):
+            for pid, (deg, tx, ty, bed), (cx, cy) in zip(names, tr, cs):
+                bed_of[pid] = bed
                 a = math.radians(deg)
                 co, si = math.cos(a), math.sin(a)
                 matrix[pid] = (co, si, s_ * (-co * cx + si * cy) + tx, s_ * (-si * cx - co * cy) + ty)
@@ -607,6 +805,59 @@ def prepare(cfg_json):
             assembled = [round((ab[2] - ab[0]) * s_, 1), round((ab[3] - ab[1]) * s_, 1)]
             S["pack"] = {"scale": s_, "matrix": matrix, "parts": {pid: pgeom[pid] for pid in names}}
             packed = True
+    hull = base["hull"]
+
+    if files > 1 and not packed:      # real positions, one window of the map per file
+        kept, s_ = ids, scale
+        for _ in range(3):            # a bigger scale lets more islands in
+            s_, beds = _plan_split(base, kept, files, uw, uh, s_, move, clear_mm)
+            again = kept_ids(s_)
+            if again == kept:
+                break
+            kept = again
+        ids = {pid for bed in beds for pid in bed}
+        scale, turned, member, shifts = s_, False, {}, {0: (0.0, 0.0)}
+        beds.sort(key=lambda bed: np.mean([pbounds[p][0] + pbounds[p][2] for p in bed]))     # west to east
+        matrix = {}
+        for bi, bed in enumerate(beds):
+            x0, y0, x1, y1 = (v * s_ for v in bbox_of(sorted(bed), bed))
+            flat = x1 - x0 <= uw + 1e-6 and y1 - y0 <= uh + 1e-6
+            for pid, (dx, dy) in bed.items():
+                bed_of[pid] = bi
+                matrix[pid] = (1.0, 0.0, dx * s_, dy * s_) if flat else (0.0, 1.0, -dy * s_, dx * s_)
+            far = {}
+            for pid, d in bed.items():
+                if d != (0.0, 0.0):
+                    far.setdefault(d, []).append(pid)
+            for d, ps in far.items():
+                shifts[len(shifts)] = d
+                member.update({pid: len(shifts) - 1 for pid in ps})
+        ab = bbox_of(sorted(ids))
+        assembled = [round((ab[2] - ab[0]) * s_, 1), round((ab[3] - ab[1]) * s_, 1)]
+        S["pack"] = {"scale": s_, "matrix": matrix, "parts": {pid: pgeom[pid] for pid in ids}, "merge": True}
+
+    split_beds = None
+    if files > 1:
+        # number the files that got something, and centre each one's pieces on its bed
+        matrix = S["pack"]["matrix"]
+        used = sorted(set(bed_of.values()))
+        bed_of = {pid: used.index(b) for pid, b in bed_of.items()}
+        split_beds = []
+        for bi in range(len(used)):
+            on = [pid for pid in matrix if bed_of[pid] == bi]
+            b = np.array([shapely.affinity.affine_transform(
+                hull.setdefault(pid, pgeom[pid].convex_hull),
+                [scale * matrix[pid][0], -scale * matrix[pid][1], scale * matrix[pid][1], scale * matrix[pid][0],
+                 matrix[pid][2], matrix[pid][3]]).bounds for pid in on])
+            bx0, by0, bx1, by1 = b[:, 0].min(), b[:, 1].min(), b[:, 2].max(), b[:, 3].max()
+            sx, sy = (bed_w - bx0 - bx1) / 2, (bed_h - by0 - by1) / 2
+            for pid in on:
+                m = matrix[pid]
+                matrix[pid] = (m[0], m[1], m[2] + sx, m[3] + sy)
+            split_beds.append({"size": [round(bx1 - bx0, 1), round(by1 - by0, 1)], "pieces": len(on),
+                               "units": [u for u in order if any(p.rsplit("#", 1)[0] == u for p in on)]})
+        xform = {pid: (scale * m[0], scale * m[1], m[2], m[3]) for pid, m in matrix.items()}
+        S["pack"].update(bed=bed_of, beds=len(used))
 
     def place(g, pid):
         a, b, xo, yo = xform[pid]
@@ -615,15 +866,17 @@ def prepare(cfg_json):
     # 3. the prepared units (planar, projected degrees) for extrude_map; packed tiles are
     # cut at their true positions, so they still mate, then moved. Built only on demand.
     S["prepared"] = None
-    S["prepared_spec"] = [(u, [(f"{u}#{i}", (0.0, 0.0) if packed else pshift[f"{u}#{i}"])
+    S["prepared_spec"] = [(u, [(f"{u}#{i}", (0.0, 0.0) if S["pack"] else pshift[f"{u}#{i}"])
                                for i in range(len(parts[u])) if f"{u}#{i}" in ids]) for u in order]
     S["scale"] = scale
 
     # 4. preview geometry in plate mm (y up; the JS flips it). Outlines are drawn at
     # 0.12mm detail; simplifying before the move is the same as after (it is a similarity)
     tol = 0.12 / scale
-    if packed:    # exact extent: a rotated part's bounds are its convex hull's bounds
-        hull = base["hull"]
+    if split_beds:    # drawn in bed coordinates, one bed per file
+        x0 = y0 = 0.0
+        x1, y1 = (max(b["size"][k] for b in split_beds) for k in (0, 1))
+    elif packed:    # exact extent: a rotated part's bounds are its convex hull's bounds
         b = np.array([place(hull.setdefault(pid, pgeom[pid].convex_hull), pid).bounds for pid in ids])
         x0, y0, x1, y1 = b[:, 0].min(), b[:, 1].min(), b[:, 2].max(), b[:, 3].max()
     else:
@@ -661,7 +914,8 @@ def prepare(cfg_json):
                        "mm2": round(p.area * scale ** 2, 1),
                        "km2": round(p.area * KM_PER_DEG ** 2, 1),
                        # a left-out part has nowhere to be drawn on a packed bed
-                       "d": path(pid, kept) if kept or not packed else ""})
+                       "bed": bed_of.get(pid, 0),
+                       "d": path(pid, kept) if kept or not S["pack"] else ""})
         out_units.append({"name": u, "parts": ps,
                           "mm2": round(sum(p.area for i, p in enumerate(parts[u])
                                            if f"{u}#{i}" in ids) * scale ** 2, 1)})
@@ -677,6 +931,8 @@ def prepare(cfg_json):
         "scale": round(scale, 3), "true_scale": round(true_scale, 3),
         "gain_pct": round(100 * (scale / true_scale - 1), 1),
         "moved": list(moved_groups.values()),
+        "files": split_beds,
+        "suggest": _suggest_split(base, ids, scale, uw, uh) if files == 1 else None,
         "filled_holes": filled,
         "dropped": sum(1 for u in out_units for p in u["parts"] if not p["kept"]),
     })
@@ -687,7 +943,7 @@ def prepare(cfg_json):
 PACK_LIMIT = 25.0     # seconds of search per piece set; the old one-shot budget was 15
 
 
-def _nester(base, kept, lo, uw, uh):
+def _nester(base, kept, lo, uw, uh, beds=1):
     """The packing search for this exact set of pieces, created on first use and kept, so
     undoing a click is instant. A new set starts from the best packing already found for
     a related set at the same settings: a superset minus the extra pieces (a removal) is
@@ -697,7 +953,7 @@ def _nester(base, kept, lo, uw, uh):
     import nest
 
     nesters = S.setdefault("nesters", {})
-    sig = (base["key"], uw, uh)
+    sig = (base["key"], uw, uh, beds)
     names = tuple(sorted(kept))
     key = (sig, names)
     nr = nesters.get(key)
@@ -723,11 +979,11 @@ def _nester(base, kept, lo, uw, uh):
         # one tolerance per map, so every search draws a part the same way
         tol = 0.1 * max(base["allb"][2] - base["allb"][0], base["allb"][3] - base["allb"][1]) / 175.0
         nr = nest.Nester([base["geom"][p] for p in names], uw, uh, lo, clearance=0.8,
-                         start=start, limit=PACK_LIMIT, tol=tol)
+                         start=start, limit=PACK_LIMIT, tol=tol, beds=beds)
         how = (" (from the last packing)" if nr.best is not None and start is not None
                and all(t is not None for t in start[1])
                else f" ({nr.extended} fitted into the last packing)" if nr.extended else "")
-        _log(f"packing {len(names)} pieces{how}...\n")
+        _log(f"packing {len(names)} pieces{f' over {beds} beds' if beds > 1 else ''}{how}...\n")
         nr.names = list(names)
         nesters[key] = nr
         # show something good straight away: a fresh search gets a short first slice
@@ -780,7 +1036,9 @@ def _build_packed(cfg, outdir, base, min_area):
     """The packed plate: cut every tile exactly as the map layout would (true positions,
     neighbour-aware gap, so the tiles still mate), then rotate and move each physical
     piece to its spot on the bed. Each piece is its own object and carries the name,
-    since a loose island no longer sits beside the tile it belongs to."""
+    since a loose island no longer sits beside the tile it belongs to.
+    Several files work the same way, one 3MF per bed. In a split that keeps real positions
+    ("merge") a region's parts on one bed stay one object with one name, as on a map plate."""
     from types import SimpleNamespace
 
     import extrude_map as em
@@ -801,7 +1059,8 @@ def _build_packed(cfg, outdir, base, min_area):
                            label_fit=0.8, label_max_h=14.0)
     colors = em._palette(len(S["prepared"]))
     abbrev = em.make_abbrev_map([])
-    scene = trimesh.Scene()
+    n_beds, bed_of, merge = pack.get("beds", 1), pack.get("bed", {}), pack.get("merge", False)
+    scenes = [trimesh.Scene() for _ in range(n_beds)]
     os.makedirs(f"{outdir}/stl", exist_ok=True)
     assembled, on_bed, pieces = {}, {}, []
     for ui, (unit, _) in enumerate(S["prepared"]):
@@ -816,12 +1075,15 @@ def _build_packed(cfg, outdir, base, min_area):
         groups = {}
         for poly in polys:
             rp = poly.representative_point()
-            groups.setdefault(min(sources, key=lambda pid: src_mm[pid].distance(rp)), []).append(poly)
-        ranked = sorted(groups.items(), key=lambda kv: -sum(p.area for p in kv[1]))
+            pid = min(sources, key=lambda pid: src_mm[pid].distance(rp))
+            groups.setdefault(bed_of[pid] if merge else pid, []).append((pid, poly))
+        ranked = sorted(groups.values(), key=lambda ps: -sum(p.area for _, p in ps))
         safe = unit.replace(" ", "_").replace("/", "-")
-        for k, (pid, ps) in enumerate(ranked):
-            co, si, ex, ey = pack["matrix"][pid]
-            moved = [aff(p, [co, -si, si, co, ex, ey]) for p in ps]
+        for k, ps in enumerate(ranked):
+            moved, bed = [], bed_of.get(ps[0][0], 0)
+            for pid, p in ps:
+                co, si, ex, ey = pack["matrix"][pid]
+                moved.append(aff(p, [co, -si, si, co, ex, ey]))
             text = em.resolve_label(unit, moved, args, abbrev)
             try:
                 mesh = em.build_labeled_tile(moved, text, thick, depth, args.label_fit, args.label_max_h)
@@ -832,13 +1094,19 @@ def _build_packed(cfg, outdir, base, min_area):
             mesh.visual.face_colors = colors[ui]
             name = safe if k == 0 else f"{safe}_{k + 1}"
             mesh.export(f"{outdir}/stl/{name}.stl")
-            scene.add_geometry(mesh, geom_name=name)
+            scenes[bed].add_geometry(mesh, geom_name=name)
             on_bed[name] = unary_union(moved)
-            pieces.append([f"{name}.stl", unit])
-    scene.export(f"{outdir}/{base}_plate.3mf")
-    print(f"\nexported {outdir}/{base}_plate.3mf with {len(pieces)} pieces at {s:.2f} mm per degree")
-    em._preview(scene, f"{outdir}/{base}_preview.png", 180, base)
-    return assembled, on_bed, pieces
+            pieces.append([f"{name}.stl", unit, bed])
+    plates = []
+    for b, scene in enumerate(scenes):
+        n = sum(p[2] == b for p in pieces)
+        if not n:
+            continue
+        path = f"{outdir}/{base}_plate.3mf" if n_beds == 1 else f"{outdir}/{base}_{b + 1}_of_{n_beds}.3mf"
+        scene.export(path)
+        plates.append(path)
+        print(f"\nexported {path} with {n} pieces at {s:.2f} mm per degree")
+    return assembled, on_bed, pieces, plates
 
 
 def _geojson_text(named):
@@ -997,29 +1265,47 @@ def build(cfg_json):
     pairs = verify_plate.fit_pairs(packed[0] if packed else {r["tile"]: unary_union(r["_parts"]) for r in rows})
     for r in rows:
         r.pop("_parts")
-    plate = f"{outdir}/{base}_plate.3mf"
-    verify_plate.render_back(plate, f"{outdir}/back_preview.png", (12, 12 * 0.75))
+    plates = packed[3] if packed else [f"{outdir}/{base}_plate.3mf"]
+    backs = []
+    for i, plate in enumerate(plates):
+        backs.append(f"{outdir}/back_preview{f'_{i + 1}' if i else ''}.png")
+        verify_plate.render_back(plate, backs[-1], (12, 12 * 0.75))
+        verify_plate.plt.close("all")
 
     zpath = f"{outdir}/{base}_stl.zip"
     with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
+        folder = {fn: f"/file_{bed + 1}" for fn, _, bed in packed[2]} if len(plates) > 1 else {}
         for fn in meshes:
-            z.write(f"{stl_dir}/{fn}", f"{base}_stl/{fn}")
+            z.write(f"{stl_dir}/{fn}", f"{base}_stl{folder.get(fn, '')}/{fn}")
+    allpath = None
+    if len(plates) > 1:
+        allpath = f"{outdir}/{base}_{len(plates)}_files.zip"
+        with zipfile.ZipFile(allpath, "w", zipfile.ZIP_STORED) as z:     # 3MFs are zips already
+            for p in plates:
+                z.write(p, p.split("/")[-1])
+    built = {r["tile"] for r in rows}
     report = {
         "tiles": rows,
         "faint": [r["tile"] for r in rows if 0 < r["glyph"] < verify_plate.FAINT],
         "pairs": len(pairs),
         "gap": [round(min(p[0] for p in pairs), 2), round(max(p[0] for p in pairs), 2)] if pairs else None,
         "overlaps": [f"{a}/{b}" for _, a, b, ov in pairs if ov > 1e-6],
-        "files": {"plate": plate, "zip": zpath, "geojson": src,
-                  "back": f"{outdir}/back_preview.png"},
+        "files": {"plate": plates[0], "zip": zpath, "geojson": src, "back": backs[0],
+                  **({"all": allpath} if allpath else {}),
+                  **{f"plate{i + 1}": p for i, p in enumerate(plates) if len(plates) > 1},
+                  **{f"back{i + 1}": p for i, p in enumerate(backs) if len(plates) > 1}},
         "stls": [f"{stl_dir}/{fn}" for fn in meshes],
         "min_area": min_area,
+        # regions so small that the puzzle gap swallowed them (Washington DC on a US plate)
+        "missing": [u for u, _ in S["prepared"] if u.replace(" ", "_").replace("/", "-") not in built],
     }
     if packed:
-        close = verify_plate.fit_pairs(packed[1])
+        bed = {fn[:-4]: b for fn, _, b in packed[2]}
+        close = [p for b in range(len(plates))
+                 for p in verify_plate.fit_pairs({n: g for n, g in packed[1].items() if bed[n] == b})]
         b = np.array([g.bounds for g in packed[1].values()])
         report.update({
-            "packed": True, "pieces": packed[2],
+            "packed": not S["pack"].get("merge", False), "pieces": packed[2], "n_files": len(plates),
             "bed_spacing": round(min(p[0] for p in close), 2) if close else None,
             "bed_overlaps": [f"{a}/{b_}" for _, a, b_, ov in close if ov > 1e-6],
             "bed_extent": [round(float(b[:, 0].min()), 1), round(float(b[:, 1].min()), 1),
