@@ -192,6 +192,34 @@ def set_triangulator(earcut):
 
 # ---------------------------------------------------------------- load
 
+HEAVY_VERTS, HEAVY_PARTS = 500_000, 5_000
+
+
+def _trim(geoms, span):
+    """Lighten a very heavy map (Canada: 660,000 points and 36,000 islands), where every step
+    would take minutes. Sizes are judged with the whole map on one 175mm plate: outlines
+    lose detail finer than 0.01mm and islands under 0.005mm2 go, so even printed several
+    times bigger nothing visible changes. A region always keeps its largest part.
+    Returns (geoms, tolerance in degrees), with tolerance 0 when nothing was done."""
+    if (sum(shapely.get_num_coordinates(g) for g in geoms) < HEAVY_VERTS
+            and sum(shapely.get_num_geometries(g) for g in geoms) < HEAVY_PARTS):
+        return geoms, 0.0
+    tol, speck = 0.01 * span / 175, 0.005 * (span / 175) ** 2
+    out = []
+    for g in geoms:
+        ps = sorted(_parts(g), key=lambda p: -p.area)
+        ps = [p for i, p in enumerate(ps) if i == 0 or p.area >= speck]
+        thin = [q for p in ps for q in _parts(_valid(p.simplify(tol, preserve_topology=True)))]
+        out.append(_valid(MultiPolygon(thin)) if len(thin) > 1 else thin[0])
+    return out, tol
+
+
+def _km2(g):
+    """True area: longitude against the sine of latitude is an equal-area map."""
+    flat = shapely.transform(g, lambda c: np.column_stack((np.radians(c[:, 0]), np.sin(np.radians(c[:, 1])))))
+    return flat.area * (KM_PER_DEG * 180 / math.pi) ** 2
+
+
 def load(text, name_prop="shapeName"):
     gj = json.loads(text)
     feats = []
@@ -225,9 +253,12 @@ def load(text, name_prop="shapeName"):
         rows.append({
             "i": i, "name": n, "parts": len(ps),
             "holes": sum(len(p.interiors) for p in ps),
-            "km2": round(g.area * k * KM_PER_DEG ** 2, 1),
+            "km2": round(_km2(g), 1),
             "verts": sum(len(p.exterior.coords) + sum(len(r.coords) for r in p.interiors) for p in ps),
         })
+    slim, S["trim"] = _trim([g for _, g in feats],
+                            max(bs[:, 2].max() - bs[:, 0].min(), bs[:, 3].max() - bs[:, 1].min()))
+    S["src"] = [[n, g] for (n, _), g in zip(feats, slim)]
     return json.dumps({"features": rows, "wrapped": bool(wrapped),
                        "bounds": [float(bs[:, 0].min()), float(bs[:, 1].min()),
                                   float(bs[:, 2].max()), float(bs[:, 3].max())]})
@@ -301,7 +332,7 @@ def match(quiz_text):
             continue
         best, best_len = None, 0.0
         edge = g.boundary
-        tol = 1e-4
+        tol = max(1e-4, 2.5 * S.get("trim", 0.0))     # trimmed borders no longer match exactly
         for sj, (_, h) in enumerate(src):
             if assign[sj] is None or not g.buffer(tol).intersects(h):
                 continue
@@ -470,26 +501,49 @@ def _base(assign, fill_holes):
     return base
 
 
-def _own_latitude(units, k, far=3.0, off=0.10):
+def _equal_area(geoms, lon0, lat0):
+    """Lambert azimuthal equal-area about (lon0, lat0), in degrees of arc from there. Long
+    straight borders get extra points first (the 60th parallel is a curve on this map), so
+    both sides of a border bend the same way."""
+    a0, s0, c0 = math.radians(lon0), math.sin(math.radians(lat0)), math.cos(math.radians(lat0))
+
+    def fwd(xy):
+        lon, lat = np.radians(xy[:, 0]) - a0, np.radians(xy[:, 1])
+        sin, cos = np.sin(lat), np.cos(lat)
+        f = np.degrees(np.sqrt(2 / (1 + s0 * sin + c0 * cos * np.cos(lon))))
+        return np.column_stack((f * cos * np.sin(lon), f * (c0 * sin - s0 * cos * np.cos(lon))))
+    return [_valid(shapely.transform(shapely.segmentize(g, 0.25), fwd)) for g in geoms]
+
+
+def _own_latitude(units, k, far=3.0, off=0.10, steep=0.35):
     """One east-west factor k can't suit regions in very different latitudes: with the US
     file's k (set by a map reaching from Samoa to the Arctic) Alaska came out twice as
     wide as it is. Groups of regions more than `far` degrees apart share no border, so
-    each can use the factor of its own latitude. Maps where no region is more than `off`
-    out, or that are all one group, are left exactly as they were."""
+    each can use the factor of its own latitude. A single group that still spans so much
+    latitude that its ends are more than `steep` out (Canada, Russia, Greenland) gets a real
+    equal-area projection. Every other map is left exactly as it was."""
     names = list(units)
-    lat = [math.cos(math.radians((units[u].bounds[1] + units[u].bounds[3]) / 2)) for u in names]
-    if all(abs(c / k - 1) <= off for c in lat):
+    box = {u: units[u].bounds for u in names}
+    cos = lambda lat: math.cos(math.radians(lat))  # noqa: E731
+
+    def stretched(y0, y1):
+        return any(abs(cos(y) / cos((y0 + y1) / 2) - 1) > steep for y in (y0, y1))
+
+    whole = _bbox(list(units.values()))
+    if all(abs(cos((b[1] + b[3]) / 2) / k - 1) <= off for b in box.values()) and not stretched(whole[1], whole[3]):
         return units
-    groups = _components([shapely.box(*units[u].bounds) for u in names], far)
-    if len(groups) < 2:
-        return units
+    groups = _components([shapely.box(*box[u]) for u in names], far)
     out = dict(units)
     for c in groups:
         x0, y0, x1, y1 = _bbox([units[names[i]] for i in c])
-        f = math.cos(math.radians((y0 + y1) / 2)) / k
-        if abs(f - 1) > 0.02:
+        xm, ym = (x0 + x1) / 2, (y0 + y1) / 2
+        if stretched(y0, y1):
+            lonlat = [shapely.affinity.affine_transform(units[names[i]], [1 / k, 0, 0, 1, 0, 0]) for i in c]
+            for i, g in zip(c, _equal_area(lonlat, xm / k, ym)):
+                out[names[i]] = translate(g, xm, ym)
+        elif len(groups) > 1 and abs(cos(ym) / k - 1) > 0.02:
             for i in c:
-                out[names[i]] = shapely.affinity.scale(units[names[i]], f, 1.0, origin=((x0 + x1) / 2, 0))
+                out[names[i]] = shapely.affinity.scale(units[names[i]], cos(ym) / k, 1.0, origin=(xm, 0))
     return out
 
 

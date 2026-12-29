@@ -32,7 +32,7 @@ let worker, seq = 0;
 const pending = new Map();
 
 function startWorker() {
-  worker = new Worker("worker.js?v=9");
+  worker = new Worker("worker.js?v=10");
   worker.onmessage = (e) => {
     const m = e.data;
     if (m.type === "status") return setEngine(m.text);
@@ -170,10 +170,35 @@ async function sourceUrls(rel, iso, adm) {
   return { geojson: m ? `${GB}/${m[1]}/${m[2]}` : info.gjDownloadURL, meta: null, info };
 }
 
-async function download(url, onProgress) {
-  const r = await fetch(url);
+// A few files are enormous (Canada's is 648 MB, more than a browser can hold as text). For
+// those, geoBoundaries' own simplified copy sits next to the full one, and still has far
+// more detail than a print can show.
+const HUGE = 40e6;     // bytes
+
+async function downloadBoundaries(url, onProgress) {
+  try {
+    return { text: await download(url, onProgress, HUGE) };
+  } catch (e) {
+    if (!e.tooBig) throw e;
+    try {
+      return { text: await download(url.replace(/\.geojson$/, "_simplified.geojson"), onProgress), fullSize: e.tooBig };
+    } catch (e2) {
+      if (e2.status !== 404 || e.tooBig > 400e6) throw e2;
+      return { text: await download(url, onProgress) };     // no simplified copy: take the big one
+    }
+  }
+}
+
+async function download(url, onProgress, limit = Infinity) {
+  const stop = new AbortController();
+  const r = await fetch(url, { signal: stop.signal });
   if (!r.ok) throw Object.assign(new Error(`HTTP ${r.status}`), { status: r.status });
   const total = +r.headers.get("content-length") || 0;
+  const tooBig = (size) => {
+    stop.abort();
+    return Object.assign(new Error("that file is too big for a browser"), { tooBig: size });
+  };
+  if (total > limit) throw tooBig(total);
   const reader = r.body.getReader();
   const chunks = [];
   let got = 0;
@@ -182,6 +207,7 @@ async function download(url, onProgress) {
     if (done) break;
     chunks.push(value);
     got += value.length;
+    if (got > limit) throw tooBig(got);
     onProgress(got, total);
   }
   return new TextDecoder().decode(await new Blob(chunks).arrayBuffer());
@@ -202,10 +228,10 @@ $("#fetch").addEventListener("click", async () => {
     const metaP = src.meta
       ? fetch(src.meta).then((r) => (r.ok ? r.json() : null)).catch(() => null)
       : Promise.resolve(src.info || null);
-    const text = await download(src.geojson, (got, total) => {
+    const { text, fullSize } = await downloadBoundaries(src.geojson, (got, total) => {
       btn.textContent = total ? `Downloading ${Math.round((100 * got) / total)}%` : `Downloading ${fmt(got / 1e6)} MB`;
     });
-    await loadText(text, "shapeName", `${iso.toLowerCase()}_${adm.toLowerCase()}`, await metaP);
+    await loadText(text, "shapeName", `${iso.toLowerCase()}_${adm.toLowerCase()}`, await metaP, fullSize);
   } catch (e) {
     showError(err, e.status === 404
       ? `geoBoundaries has no ${rel} ${adm} file for ${iso}. Try another release or level.`
@@ -220,6 +246,10 @@ $("#upload").addEventListener("change", async (e) => {
   const f = e.target.files[0];
   if (!f) return;
   showError($("#source-error"), "");
+  if (f.size > 400e6) {
+    e.target.value = "";
+    return showError($("#source-error"), "That file is too big for a browser (the limit is about 400 MB). Simplify it first, for example at mapshaper.org.");
+  }
   try {
     await loadText(await f.text(), "shapeName", f.name.replace(/\.(geo)?json$/i, ""), null);
   } catch (err) {
@@ -231,7 +261,7 @@ document.querySelector(".link").addEventListener("keydown", (e) => {
   if (e.key === "Enter" || e.key === " ") $("#upload").click();
 });
 
-async function loadText(text, nameProp, base, meta) {
+async function loadText(text, nameProp, base, meta, fullSize) {
   setEngine("Reading boundaries…");
   let info;
   try {
@@ -243,7 +273,7 @@ async function loadText(text, nameProp, base, meta) {
     setEngine("ready");
   }
   Object.assign(state, { text, nameProp, base, features: info.features, overrides: {}, build: null });
-  renderSourceInfo(info, meta);
+  renderSourceInfo(info, meta, fullSize);
   resetSplit();
   await runMatch();
   ["#step-names", "#step-layout", "#step-build"].forEach((s) => show($(s)));
@@ -252,7 +282,7 @@ async function loadText(text, nameProp, base, meta) {
   selectTab("layout");
 }
 
-function renderSourceInfo(info, meta) {
+function renderSourceInfo(info, meta, fullSize) {
   const el = $("#source-info");
   const verts = info.features.reduce((a, f) => a + f.verts, 0);
   const rows = [
@@ -266,6 +296,7 @@ function renderSourceInfo(info, meta) {
     html += `<div class="note warn">This file is coarse. For a small country, try gbHumanitarian.</div>`;
   if (/openstreetmap/i.test(src))
     html += `<div class="note">OpenStreetMap areas include lakes. If your quiz shows a big lake as water, it will print solid here.</div>`;
+  if (fullSize) html += `<div class="note">The full file is over ${fmt(Math.floor(fullSize / 1e7) * 10, 0)} MB, so this is geoBoundaries' lighter version. The difference is too fine to see in a print.</div>`;
   if (info.wrapped) html += `<div class="note">This country crosses the 180° line; its eastern parts were shifted to sit next to the rest.</div>`;
   el.innerHTML = html;
   show(el);
